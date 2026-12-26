@@ -20,6 +20,9 @@ dist/deb/rcc_1.4.8-1_armhf.deb 608,118 B
   md5    c236adb3d552ebd96ed3b3f07b8a9710
 dist/deb/rcc_1.4.8-1_i386.deb  639,916 B
   md5    a6f4d4903e5941262c3f799cf535fc91
+dist/rcc-1.4.8-windows-x64-setup.exe  557,056 B
+  md5    72f8d015552a13dbbc7c90af0d263928
+  (GUI installer: double-click, choose directory, English UI)
 
 ## Inner binaries (bytes)
 
