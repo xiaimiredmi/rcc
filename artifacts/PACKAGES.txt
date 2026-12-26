@@ -23,6 +23,9 @@ dist/deb/rcc_1.4.8-1_i386.deb  639,916 B
 dist/rcc-1.4.8-windows-x64-setup.exe  557,056 B
   md5    72f8d015552a13dbbc7c90af0d263928
   (GUI installer: double-click, choose directory, English UI)
+dist/rcc-1.4.8-windows-win32-setup.exe  531,456 B
+  md5    c962c013d92b7da46a9f613581506107
+  (GUI installer, 32-bit payload: double-click, choose directory, English UI)
 
 ## Inner binaries (bytes)
 
