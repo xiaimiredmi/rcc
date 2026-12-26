@@ -1,0 +1,9 @@
+rcc 1.4.6 (build 2026-12-13) regression - linux/aarch64 musl
+Runner: qemu-aarch64-static (shell wrapper /tmp/rcc-a64.sh)
+Result: 49 passed, 0 failed, 3 skipped
+Skipped: t46_asm_bitops, t50_int128, t54_asm_membit.
+t51 color diagnostic: PASS
+t52 scanf/sscanf/fscanf family: PASS
+t53 remove/rename file-operation flow: PASS
+t55 struct layout (aligned/packed): MATCH
+(Per-case tally from closure_evidence_146.json; compiler not rerun this round.)

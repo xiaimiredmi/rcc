@@ -1,0 +1,374 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+// Type system: C's types are represented with Rust enums.
+// Structs/unions are shared via Rc to avoid deep copies; comparison uses pointer equality.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Calling convention
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Abi {
+    /// System V AMD64: Linux / macOS / BSD
+    SysV,
+    /// Microsoft x64: Windows
+    Win64,
+    /// AArch64 AAPCS64: Linux / Android (Termux)
+    A64,
+    /// x86-64 macOS (Mach-O, System V argument passing)
+    Darwin,
+    /// arm64 macOS (Mach-O, AAPCS64 argument passing)
+    DarwinA64,
+    /// 32-bit x86 (cdecl: all arguments go on the stack)
+    I386,
+    /// 32-bit ARMv7 AAPCS hard float (VFP): Linux EABI
+    Arm7,
+    /// 32-bit Windows (PE32): cdecl stack argument passing same as I386, runtime goes through the kernel32 IAT
+    Win32,
+}
+
+impl Abi {
+    /// Number of register-passed arguments
+    pub fn reg_args(&self) -> usize {
+        match self {
+            Abi::SysV => 6,
+            Abi::Win64 => 4,
+            Abi::A64 => 8,
+            Abi::Darwin => 6,
+            Abi::DarwinA64 => 8,
+            Abi::Arm7 => 4,
+            Abi::I386 | Abi::Win32 => 0,
+        }
+    }
+    /// Shadow space size in bytes
+    /// Win64's prologue additionally pushes rdi/rsi (2 of the 8x3), so the stack-argument base must shift accordingly
+    /// Offset of the i-th argument on the stack (relative to the frame pointer); on i386 cdecl everything goes on the stack with 4-byte slots
+    pub fn stack_arg_off(&self, i: usize) -> i64 {
+        match self {
+            Abi::SysV | Abi::Darwin => 16 + ((i - 6) as i64) * 8,
+            // Win64: 16 (return address + saved rbp) + 16 (half the shadow space) + 32 (extra rdi/rsi saves)
+            Abi::Win64 => 64 + ((i - 4) as i64) * 8,
+            Abi::A64 | Abi::DarwinA64 => 16 + ((i - 8) as i64) * 8,
+            Abi::Arm7 => 8 + ((i - 4) as i64) * 4,
+            Abi::I386 | Abi::Win32 => 8 + (i as i64) * 4,
+        }
+    }
+
+    /// Bytes of registers additionally pushed and saved in the prologue (Win64's rdi/rsi)
+    pub fn reg_save_bytes(&self) -> usize {
+        match self {
+            Abi::SysV => 0,
+            Abi::Win64 => 16,
+            Abi::A64 => 0,
+            Abi::Darwin => 0,
+            Abi::DarwinA64 => 0,
+            Abi::Arm7 => 0,
+            Abi::I386 | Abi::Win32 => 0,
+        }
+    }
+
+    /// Offset of the k-th "stack-placed" argument relative to the frame pointer
+    pub fn stack_arg_off_k(&self, k: usize) -> i64 {
+        match self {
+            Abi::SysV | Abi::Darwin => 16 + (k as i64) * 8,
+            Abi::Win64 => 64 + (k as i64) * 8,
+            Abi::A64 | Abi::DarwinA64 => 16 + (k as i64) * 8,
+            Abi::Arm7 | Abi::I386 | Abi::Win32 => 8 + (k as i64) * 4,
+        }
+    }
+
+    /// Number of floating-point registers (SysV/AArch64 8, Win64 4, i386 none)
+    pub fn fp_args(&self) -> usize {
+        match self {
+            Abi::Win64 => 4,
+            Abi::I386 | Abi::Win32 => 0,
+            _ => 8,
+        }
+    }
+
+    pub fn shadow(&self) -> usize {
+        match self {
+            Abi::SysV => 0,
+            Abi::Win64 => 32,
+            Abi::A64 => 0,
+            Abi::Darwin => 0,
+            Abi::DarwinA64 => 0,
+            Abi::Arm7 => 0,
+            Abi::I386 | Abi::Win32 => 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Ty {
+    Void,
+    Char,
+    Short,
+    Int,
+    Long,
+    Ptr(Box<Ty>),
+    Array(Box<Ty>, usize),
+    Struct(Rc<StructDef>),
+    Union(Rc<StructDef>),
+    Func(Rc<FuncTy>),
+    /// Double-precision floating point (float is also treated as double)
+    Double,
+    /// Signed 128-bit integer (__int128 / __int128_t), two 64-bit halves.
+    Int128,
+    /// Unsigned 128-bit integer (unsigned __int128 / __uint128_t).
+    Unsigned128,
+    /// Unsigned integer: the inner type is always Char / Short / Int / Long.
+    /// Only affects zero-extension, logical shift right, unsigned div/mod and unsigned comparison; the width is unchanged.
+    Unsigned(Box<Ty>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub name: String,
+    pub ty: Ty,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub tag: String,
+    // Members / size / align / live in RefCell so a forward-declared transient
+    // Rc can be filled in place when the complete definition arrives; every
+    // holder of the transient Rc then sees the completed members.
+    pub members: RefCell<Vec<Member>>,
+    pub size: RefCell<usize>,
+    pub align: RefCell<usize>,
+    pub is_union: bool,
+    pub complete: RefCell<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FuncTy {
+    pub ret: Ty,
+    pub params: Vec<Ty>,
+    pub names: Vec<String>,
+    pub variadic: bool,
+    /// true when declared with an explicit `(void)` parameter list.
+    pub void_sig: bool,
+}
+
+impl PartialEq for Ty {
+    fn eq(&self, other: &Ty) -> bool {
+        match (self, other) {
+            (Ty::Void, Ty::Void) => true,
+            (Ty::Char, Ty::Char) => true,
+            (Ty::Short, Ty::Short) => true,
+            (Ty::Int, Ty::Int) => true,
+            (Ty::Long, Ty::Long) => true,
+            (Ty::Unsigned(a), Ty::Unsigned(b)) => a == b,
+            (Ty::Int128, Ty::Int128) => true,
+            (Ty::Unsigned128, Ty::Unsigned128) => true,
+            (Ty::Int128, Ty::Unsigned128) | (Ty::Unsigned128, Ty::Int128) => true,
+            // unsigned and the same-width signed type agree on width, so they may be mutually assigned / passed
+            (Ty::Unsigned(a), b) | (b, Ty::Unsigned(a)) => {
+                size_of(a) == size_of(b) && b.is_integer()
+            }
+            (Ty::Ptr(a), Ty::Ptr(b)) => a == b,
+            (Ty::Array(a, n), Ty::Array(b, m)) => a == b && n == m,
+            // Structs are compared by identity to avoid infinite recursion on self-referential types
+            (Ty::Struct(a), Ty::Struct(b)) => Rc::ptr_eq(a, b),
+            (Ty::Union(a), Ty::Union(b)) => Rc::ptr_eq(a, b),
+            (Ty::Func(a), Ty::Func(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+pub fn align_to(n: usize, a: usize) -> usize {
+    if a <= 1 {
+        n
+    } else {
+        (n + a - 1) / a * a
+    }
+}
+
+/// Pointer width of the target data model (x86-64 / aarch64 = 8, i386 = 4).
+/// The parser goes through here uniformly when computing struct layout and stack slots; switching targets only changes this one switch.
+static PTR_SIZE: AtomicUsize = AtomicUsize::new(8);
+
+pub fn set_ptr_size(n: usize) {
+    PTR_SIZE.store(n, Ordering::Relaxed);
+}
+
+pub fn ptr_size() -> usize {
+    PTR_SIZE.load(Ordering::Relaxed)
+}
+
+pub fn size_of(t: &Ty) -> usize {
+    match t {
+        Ty::Void => 1,
+        Ty::Char => 1,
+        Ty::Short => 2,
+        Ty::Int => 4,
+        Ty::Long => ptr_size(),
+        Ty::Ptr(_) => ptr_size(),
+        Ty::Array(e, n) => size_of(e) * n,
+        Ty::Struct(s) | Ty::Union(s) => *s.size.borrow(),
+        Ty::Func(_) => ptr_size(),
+        Ty::Double => 8,
+        Ty::Int128 | Ty::Unsigned128 => 16,
+        Ty::Unsigned(t) => size_of(t),
+    }
+}
+
+pub fn align_of(t: &Ty) -> usize {
+    match t {
+        Ty::Array(e, _) => align_of(e),
+        Ty::Struct(s) | Ty::Union(s) => s.align.borrow().max(1),
+        Ty::Void => 1,
+        Ty::Char => 1,
+        Ty::Short => 2,
+        Ty::Int => 4,
+        Ty::Double => 8,
+        Ty::Int128 | Ty::Unsigned128 => 16,
+        Ty::Unsigned(t) => align_of(t),
+        _ => ptr_size(),
+    }
+}
+
+impl Ty {
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Ty::Char | Ty::Short | Ty::Int | Ty::Long | Ty::Int128 | Ty::Unsigned128 | Ty::Unsigned(_))
+    }
+    pub fn is_int128(&self) -> bool {
+        matches!(self, Ty::Int128 | Ty::Unsigned128)
+    }
+    pub fn is_unsigned(&self) -> bool {
+        matches!(self, Ty::Unsigned(_) | Ty::Unsigned128)
+    }
+    /// Strip the unsigned wrapper to get the same-width signed type
+    pub fn signed_of(&self) -> Ty {
+        match self {
+            Ty::Unsigned(t) => (**t).clone(),
+            Ty::Unsigned128 => Ty::Int128,
+            other => other.clone(),
+        }
+    }
+    pub fn is_ptr(&self) -> bool {
+        matches!(self, Ty::Ptr(_))
+    }
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::Double)
+    }
+    pub fn is_arith(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+    pub fn is_array(&self) -> bool {
+        matches!(self, Ty::Array(..))
+    }
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Ty::Struct(_) | Ty::Union(_))
+    }
+    pub fn is_scalar(&self) -> bool {
+        self.is_integer() || self.is_ptr()
+    }
+    /// Get the element type of a pointer/array
+    pub fn pointee(&self) -> Ty {
+        match self {
+            Ty::Ptr(b) => (**b).clone(),
+            Ty::Array(b, _) => (**b).clone(),
+            _ => Ty::Int,
+        }
+    }
+    /// Arrays and functions decay to pointers in expressions
+    pub fn decay(&self) -> Ty {
+        match self {
+            Ty::Array(b, _) => Ty::Ptr(b.clone()),
+            Ty::Func(f) => Ty::Ptr(Box::new(Ty::Func(f.clone()))),
+            _ => self.clone(),
+        }
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            Ty::Void => "void".into(),
+            Ty::Char => "char".into(),
+            Ty::Short => "short".into(),
+            Ty::Int => "int".into(),
+            Ty::Long => "long".into(),
+            Ty::Ptr(b) => format!("{}*", b.describe()),
+            Ty::Array(b, n) => format!("{}[{}]", b.describe(), n),
+            Ty::Struct(s) => format!("struct {}", s.tag),
+            Ty::Union(s) => format!("union {}", s.tag),
+            Ty::Func(f) => format!("{}()", f.ret.describe()),
+            Ty::Double => "double".into(),
+            Ty::Int128 => "__int128".into(),
+            Ty::Unsigned128 => "unsigned __int128".into(),
+            Ty::Unsigned(t) => format!("unsigned {}", t.describe()),
+        }
+    }
+}
+/// Argument landing spot: integer register / floating-point register / stack
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ArgLoc {
+    Gp(usize),
+    Fp(usize),
+    Stack(usize),
+}
+
+/// Decide the landing spot of each argument/parameter according to the ABI.
+/// SysV and AAPCS64 use separate counters for integers and floats; Win64 allocates by "position".
+pub fn plan_args(abi: Abi, tys: &[Ty]) -> Vec<ArgLoc> {
+    let mut out = Vec::with_capacity(tys.len());
+    let (mut gp, mut fp, mut stk) = (0usize, 0usize, 0usize);
+    let gp_max = abi.reg_args();
+    let fp_max = abi.fp_args();
+    for t in tys.iter() {
+        let is_f = t.is_float();
+        // A 128-bit value travels as two consecutive 64-bit stack slots
+        // (low half then high half); the register pair ABI is not wired.
+        if t.is_int128() {
+            out.push(ArgLoc::Stack(stk));
+            out.push(ArgLoc::Stack(stk + 1));
+            stk += 2;
+            continue;
+        }
+        let loc = match abi {
+            Abi::I386 | Abi::Win32 => {
+                // cdecl: doubles take two 4-byte slots, everything else one
+                let k = stk;
+                stk += if is_f { 2 } else { 1 };
+                ArgLoc::Stack(k)
+            }
+            Abi::Win64 => {
+                if out.len() < 4 {
+                    if is_f {
+                        ArgLoc::Fp(out.len())
+                    } else {
+                        ArgLoc::Gp(out.len())
+                    }
+                } else {
+                    let k = stk;
+                    stk += 1;
+                    ArgLoc::Stack(k)
+                }
+            }
+            _ => {
+                if is_f {
+                    if fp < fp_max {
+                        let k = fp;
+                        fp += 1;
+                        ArgLoc::Fp(k)
+                    } else {
+                        let k = stk;
+                        stk += 1;
+                        ArgLoc::Stack(k)
+                    }
+                } else if gp < gp_max {
+                    let k = gp;
+                    gp += 1;
+                    ArgLoc::Gp(k)
+                } else {
+                    let k = stk;
+                    stk += 1;
+                    ArgLoc::Stack(k)
+                }
+            }
+        };
+        out.push(loc);
+    }
+    out
+}

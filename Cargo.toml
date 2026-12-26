@@ -1,0 +1,13 @@
+[package]
+name = "rcc"
+version = "0.1.0"
+edition = "2021"
+description = "A small C compiler written in Rust, targeting x86-64 SysV"
+
+[[bin]]
+name = "rcc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+panic = "abort"

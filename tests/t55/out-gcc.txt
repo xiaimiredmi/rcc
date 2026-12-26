@@ -1,0 +1,7 @@
+Plain size=12 off.a=0 off.b=4 off.c=8
+Packed size=6 off.a=0 off.b=1 off.c=5
+Aligned16 size=16 off.a=0 off.b=4 off.c=0
+Nested size=16 off.a=0 off.b=4 off.c=12
+PackedNested size=7 off.a=0 off.b=1 off.c=6
+MemberAlign size=16 off.a=0 off.b=8 off.c=12
+UnionU size=8 align=8

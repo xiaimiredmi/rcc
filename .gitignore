@@ -1,0 +1,8 @@
+target/
+*.o
+*.exe
+dist/win64/
+dist/win32/
+dist/linux/
+dist/termux/
+!dist/*.zip

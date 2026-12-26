@@ -1,0 +1,60 @@
+=== rcc 1.4.6 extraction smoke (fresh local build, no upload) ===
+
+--- rcc-linux.tar.gz / unpacked linux dir (smoke-extract.sh) ---
+RUN   rcc-aarch64 (qemu-aarch64-static)
+      rcc 1.4.6 (build 2026-12-13)
+      C compiler, default target: linux/aarch64 (AAPCS64)
+RUN   rcc-armv7 (qemu-arm-static)
+      rcc 1.4.6 (build 2026-12-13)
+      C compiler, default target: linux/armv7 (AAPCS hardfloat)
+RUN   rcc-i686 (qemu-i386-static)
+      rcc 1.4.6 (build 2026-12-13)
+      C compiler, default target: linux/i386 (cdecl)
+RUN   rcc-x86_64 (host)
+      rcc 1.4.6 (build 2026-12-13)
+      C compiler, default target: linux/x86-64 (SysV ABI)
+smoke-extract: ran=4 skipped=0 fail=0
+
+--- rcc-termux.tar.gz (smoke-extract.sh) ---
+RUN   termux/rcc-aarch64 (qemu-aarch64-static)
+      rcc 1.4.6 (build 2026-12-13)
+RUN   termux/rcc-armv7 (qemu-arm-static)
+      rcc 1.4.6 (build 2026-12-13)
+RUN   termux/rcc-i686 (qemu-i386-static)
+      rcc 1.4.6 (build 2026-12-13)
+RUN   termux/rcc-x86_64 (host)
+      rcc 1.4.6 (build 2026-12-13)
+smoke-extract: ran=4 skipped=0 fail=0
+
+--- rcc-win64.zip (smoke-extract.sh, PE32+) ---
+SKIP  rcc.exe (PE64; wine64 not available in this environment)
+smoke-extract: ran=0 skipped=1 fail=0
+wine64/wine were rolled out of this round's sandbox image; the PE32+ product
+is not executed at package level here. The 49/0/3 win64 tally is the upstream
+six-target run in closure_evidence_146.json.
+
+--- rcc-win32.zip (smoke-extract.sh, PE32) ---
+SKIP  rcc.exe (PE32; wine32 not available in this environment)
+smoke-extract: ran=0 skipped=1 fail=0
+PE32 is compiled/linked only; not executed (no libwine:i386). SKIP, not FAIL.
+
+--- deb control (dpkg-deb -f) ---
+amd64  Version: 1.4.6-1  Architecture: amd64
+arm64  Version: 1.4.6-1  Architecture: arm64
+armhf  Version: 1.4.6-1  Architecture: armhf
+i386   Version: 1.4.6-1  Architecture: i386
+
+--- deb postinst KEEP (only current version dir retained) ---
+KEEP="/usr/lib/rcc/1.4.6"  (amd64)
+KEEP="/usr/lib/rcc/1.4.6"  (arm64)
+KEEP="/usr/lib/rcc/1.4.6"  (armhf)
+KEEP="/usr/lib/rcc/1.4.6"  (i386)
+Control/postinst contain no 1.4.5 reference.
+
+--- deb real runs ---
+amd64  native:           rcc 1.4.6 (build 2026-12-13)
+arm64  qemu-aarch64:     rcc 1.4.6 (build 2026-12-13)
+armhf  qemu-arm:         rcc 1.4.6 (build 2026-12-13)
+i386   qemu-i386:        rcc 1.4.6 (build 2026-12-13)
+
+=== smoke done ===

@@ -1,0 +1,14 @@
+# Corpus: tests/artifacts.sh generated output (1.4.6 final run)
+# Five validated output files (script canonical five-file total):
+art_png.png  3,147,060 bytes
+art_bmp.bmp  3,145,782 bytes
+art_wav.wav  1,764,044 bytes
+art_csv.csv  7,284,877 bytes
+art_zip.zip      2,139 bytes
+five-file total 15,343,902 bytes
+# Full out directory (files only, compiled probes + run/build logs + manifest):
+# 15,558,110 bytes.
+# Floor 10,485,760 bytes -> PASS
+# Structural checks: PNG signature/zlib decompress to the right size, BMP
+# 1024x1024 body, WAV 44100 Hz mono 20s real signal, CSV row count, ZIP CRCs
+# and entry count -- all ok. ARTIFACTS PASS.

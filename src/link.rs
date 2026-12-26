@@ -1,0 +1,1467 @@
+// Linker: merge several Objects and write an ELF64 executable directly (without invoking ld).
+
+use crate::assembler::{FixKind, Object, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT};
+use std::collections::BTreeMap;
+
+fn align_up(v: u64, a: u64) -> u64 {
+    if a == 0 {
+        return v;
+    }
+    (v + a - 1) / a * a
+}
+
+pub struct Merged {
+    pub text: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub data: Vec<u8>,
+    pub bss_len: u64,
+    pub syms: BTreeMap<String, (u8, u64)>,
+    pub fixups: Vec<(u8, u64, String, FixKind, i64)>,
+    /// Source files referenced by `.file` directives; dbg_lines indexes into this.
+    pub dbg_files: Vec<String>,
+    /// (file index, offset into merged .text, source line) from `.loc`.
+    pub dbg_lines: Vec<(u32, u64, u64)>,
+}
+
+impl Merged {
+    pub fn sym(&self, name: &str) -> Option<(u8, u64)> {
+        self.syms.get(name).copied()
+    }
+}
+
+fn local_key(obj: usize, name: &str) -> String {
+    if name.starts_with(".L.") {
+        format!(".L{}->{}", obj, name)
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn merge(objs: &[Object]) -> Result<Merged, String> {
+    let mut m = Merged {
+        text: Vec::new(),
+        rodata: Vec::new(),
+        data: Vec::new(),
+        bss_len: 0,
+        syms: BTreeMap::new(),
+        fixups: Vec::new(),
+        dbg_files: Vec::new(),
+        dbg_lines: Vec::new(),
+    };
+    let mut bases: Vec<[u64; 4]> = Vec::new();
+
+    for o in objs {
+        let t = m.text.len() as u64;
+        m.text.extend_from_slice(&o.text);
+        let r = m.rodata.len() as u64;
+        m.rodata.extend_from_slice(&o.rodata);
+        let d = m.data.len() as u64;
+        m.data.extend_from_slice(&o.data);
+        let b = m.bss_len;
+        m.bss_len += o.bss.len() as u64;
+        bases.push([t, r, d, b]);
+        // ensure the start of the next object is aligned
+        while m.text.len() % 16 != 0 {
+            m.text.push(0);
+        }
+        while m.rodata.len() % 16 != 0 {
+            m.rodata.push(0);
+        }
+        while m.data.len() % 16 != 0 {
+            m.data.push(0);
+        }
+        m.bss_len = align_up(m.bss_len, 16);
+    }
+
+    for (i, o) in objs.iter().enumerate() {
+        let base = bases[i];
+        for (name, (sec, off)) in o.labels.iter() {
+            let g = match *sec {
+                SEC_TEXT => base[0] + *off,
+                SEC_RODATA => base[1] + *off,
+                SEC_DATA => base[2] + *off,
+                _ => base[3] + *off,
+            };
+            // .L.* are object-private labels (string constants, return stubs); different objects may reuse
+            // the same names, so they must be namespaced by object index, otherwise a later object's references point at an earlier object's data
+            let key = local_key(i, name);
+            // Global symbols (non-.L.*) use the bare name with "last definition wins": user objects are
+            // linked after the runtime, so a user-defined function with the same name (e.g. bsearch)
+            // correctly overrides the built-in libc symbol, matching real libc interposition semantics.
+            m.syms.insert(key, (*sec, g));
+        }
+    }
+
+    for (i, o) in objs.iter().enumerate() {
+        let base = bases[i];
+        for f in o.fixups.iter() {
+            let add = match f.sec {
+                SEC_TEXT => base[0],
+                SEC_RODATA => base[1],
+                SEC_DATA => base[2],
+                _ => base[3],
+            };
+            m.fixups
+                .push((f.sec, add + f.off, local_key(i, &f.sym), f.kind, f.addend));
+        }
+    }
+
+    for (i, o) in objs.iter().enumerate() {
+        let base = bases[i];
+        if o.line_info.is_empty() {
+            continue;
+        }
+        let fidx = match &o.file_name {
+            Some(f) => match m.dbg_files.iter().position(|x| x == f) {
+                Some(j) => j as u32,
+                None => {
+                    m.dbg_files.push(f.clone());
+                    (m.dbg_files.len() - 1) as u32
+                }
+            },
+            None => 0,
+        };
+        for (off, line) in o.line_info.iter() {
+            m.dbg_lines.push((fidx, base[0] + off, *line));
+        }
+    }
+    Ok(m)
+}
+
+fn sleb128(mut v: i64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+        if !done {
+            b |= 0x80;
+        }
+        out.push(b);
+        if done {
+            break;
+        }
+    }
+}
+
+fn uleb128(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Build a DWARF v4 `.debug_line` section: a function-level line table whose
+/// addresses are absolute virtual addresses (valid for a non-PIE ET_EXEC).
+fn build_debug_line(text_va: u64, files: &[String], lines: &[(u32, u64, u64)]) -> Vec<u8> {
+    let mut prog: Vec<u8> = Vec::new();
+    let mut prev = 1i64;
+    for (_, off, line) in lines {
+        prog.push(0); // DW_LNE (extended opcode)
+        prog.push(9); // length = sub-opcode(1) + address(8)
+        prog.push(2); // DW_LNE_set_address
+        prog.extend_from_slice(&(text_va + off).to_le_bytes());
+        let d = *line as i64 - prev;
+        if d != 0 {
+            prog.push(3); // DW_LNS_advance_line
+            sleb128(d, &mut prog);
+            prev = *line as i64;
+        }
+        prog.push(1); // DW_LNS_copy
+    }
+    prog.push(0); // DW_LNE (extended opcode)
+    prog.push(1); // length = 1
+    prog.push(1); // DW_LNE_end_sequence
+
+    let mut h: Vec<u8> = Vec::new();
+    h.extend_from_slice(&0u32.to_le_bytes()); // header_length placeholder
+    h.push(1); // minimum_instruction_length
+    h.push(1); // maximum_operations_per_instruction (DWARF4)
+    h.push(1); // default_is_stmt
+    h.push(0xFB); // line_base = -5
+    h.push(14); // line_range
+    h.push(13); // opcode_base
+    h.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    h.push(0); // include_directories (empty)
+    for f in files {
+        h.extend_from_slice(f.as_bytes());
+        h.push(0);
+        uleb128(0, &mut h); // directory index
+        uleb128(0, &mut h); // mtime
+        uleb128(0, &mut h); // size
+    }
+    h.push(0); // end of file_names
+    let hl = (h.len() - 4) as u32;
+    h[0..4].copy_from_slice(&hl.to_le_bytes());
+
+    let mut out: Vec<u8> = Vec::new();
+    let unit_len = (2 + h.len() + prog.len()) as u32;
+    out.extend_from_slice(&unit_len.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes()); // version
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&prog);
+    out
+}
+
+fn push_shdr(file: &mut Vec<u8>, name: u32, ty: u32, addr: u64, off: u64, size: u64, align: u64) {
+    file.extend_from_slice(&name.to_le_bytes());
+    file.extend_from_slice(&ty.to_le_bytes());
+    file.extend_from_slice(&0u64.to_le_bytes()); // flags
+    file.extend_from_slice(&addr.to_le_bytes());
+    file.extend_from_slice(&off.to_le_bytes());
+    file.extend_from_slice(&size.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes()); // link
+    file.extend_from_slice(&0u32.to_le_bytes()); // info
+    file.extend_from_slice(&align.to_le_bytes());
+    file.extend_from_slice(&0u64.to_le_bytes()); // entsize
+}
+
+/// Write the merged result as a static ELF64 executable. Returns success.
+pub fn write_elf(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    write_elf_machine(m, entry, out, 0x3E)
+}
+
+/// machine: 0x3E = x86-64, 0xB7 = AArch64
+pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Result<(), String> {
+    let base: u64 = 0x400000;
+    let ehsize: u64 = 64;
+    let phentsize: u64 = 56;
+    let phnum: u64 = 2;
+    let hdr_size = ehsize + phentsize * phnum;
+
+    let text_va = base + align_up(hdr_size, 0x1000);
+    let rodata_va = text_va + m.text.len() as u64;
+    let seg1_end = align_up(rodata_va + m.rodata.len() as u64, 0x1000);
+    let data_va = seg1_end;
+    let bss_va = data_va + m.data.len() as u64;
+    let seg2_end = align_up(bss_va + m.bss_len, 0x1000);
+
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => text_va + off,
+            SEC_RODATA => rodata_va + off,
+            SEC_DATA => data_va + off,
+            _ => bss_va + off,
+        }
+    };
+
+    let (esec, eoff) = m
+        .sym(entry)
+        .ok_or_else(|| format!("entry symbol '{}' not found (link a crt0 first)", entry))?;
+    let entry_va = vaddr(esec, eoff);
+
+    // apply relocations
+    let mut text = m.text.clone();
+    let mut rodata = m.rodata.clone();
+    let mut data = m.data.clone();
+
+    for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        let (ssec, soff) = m
+            .sym(sym)
+            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let s_addr = vaddr(ssec, soff) as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        let value = match kind {
+            FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
+            FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => s_addr + addend,
+        };
+        let buf: &mut Vec<u8> = match *sec {
+            SEC_TEXT => &mut text,
+            SEC_RODATA => &mut rodata,
+            SEC_DATA => &mut data,
+            _ => return Err("relocation in bss".to_string()),
+        };
+        let o = *off as usize;
+        match kind {
+            FixKind::Abs64 => {
+                if o + 8 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            }
+            FixKind::Abs32 => {
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::Pc32 | FixKind::Plt32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("relocation overflow for '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::A64Call26 => {
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                let word = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+                let delta = value - p_addr;
+                if delta % 4 != 0 || delta.abs() > (1 << 27) {
+                    return Err(format!("call out of range for '{}'", sym));
+                }
+                let imm = ((delta >> 2) as u32) & 0x03FF_FFFF;
+                let nw = (word & 0xFC00_0000) | imm;
+                buf[o..o + 4].copy_from_slice(&nw.to_le_bytes());
+            }
+            FixKind::A64AdrpHi21 => {
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                let word = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+                let delta = (value & !0xFFF) - (p_addr & !0xFFF);
+                let v = delta >> 12;
+                let immlo = (v & 3) as u32;
+                let immhi = ((v >> 2) & 0x7FFFF) as u32;
+                let nw = (word & 0x9F00_001F) | (immlo << 29) | (immhi << 5);
+                buf[o..o + 4].copy_from_slice(&nw.to_le_bytes());
+            }
+            FixKind::A64AddLo12 => {
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                let word = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+                let lo = (value & 0xFFF) as u32;
+                let nw = (word & 0xFFC0_03FF) | (lo << 10);
+                buf[o..o + 4].copy_from_slice(&nw.to_le_bytes());
+            }
+            FixKind::ArmCall24 | FixKind::ArmAddr16 => {
+                return Err("ARM relocation used in a non-ARM target".to_string());
+            }
+        }
+    }
+
+    // assemble the file
+    let mut file: Vec<u8> = Vec::new();
+
+    // ELF header
+    let mut eh = [0u8; 64];
+    eh[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    eh[4] = 2; // 64-bit
+    eh[5] = 1; // little endian
+    eh[6] = 1; // version
+    eh[7] = 0;
+    eh[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    eh[18..20].copy_from_slice(&machine.to_le_bytes()); // 0x3E=x86-64, 0xB7=aarch64
+    eh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    eh[24..32].copy_from_slice(&entry_va.to_le_bytes());
+    eh[32..40].copy_from_slice(&ehsize.to_le_bytes()); // e_phoff
+    eh[40..48].copy_from_slice(&0u64.to_le_bytes()); // e_shoff
+    eh[48..52].copy_from_slice(&0u32.to_le_bytes());
+    eh[52..54].copy_from_slice(&(ehsize as u16).to_le_bytes());
+    eh[54..56].copy_from_slice(&(phentsize as u16).to_le_bytes());
+    eh[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    eh[58..60].copy_from_slice(&0u16.to_le_bytes());
+    eh[60..62].copy_from_slice(&0u16.to_le_bytes());
+    eh[62..64].copy_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&eh);
+
+    let seg1_filesz = rodata_va + rodata.len() as u64 - base;
+    let seg2_filesz = data.len() as u64;
+    // AArch64: the kernel/qemu places the initial SP at the end of the image; without a reserved stack region,
+    // main's stack frame would overwrite the tail of the last global array in bss. Reserve a 1 MiB stack region here.
+    let stack_reserve: u64 = if machine == 0xB7 { 1 << 20 } else { 0 };
+    let seg2_memsz = bss_va + m.bss_len - data_va + stack_reserve;
+
+    let ph = |p_type: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64| -> [u8; 56] {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(&p_type.to_le_bytes());
+        b[4..8].copy_from_slice(&flags.to_le_bytes());
+        b[8..16].copy_from_slice(&off.to_le_bytes());
+        b[16..24].copy_from_slice(&va.to_le_bytes());
+        b[24..32].copy_from_slice(&va.to_le_bytes());
+        b[32..40].copy_from_slice(&filesz.to_le_bytes());
+        b[40..48].copy_from_slice(&memsz.to_le_bytes());
+        b[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        b
+    };
+
+    file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz)); // R+X
+    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, seg2_filesz, seg2_memsz)); // RW
+
+    while file.len() as u64 % 0x1000 != 0 {
+        file.push(0);
+    }
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&rodata);
+    while (file.len() as u64) < data_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&data);
+    let _ = seg2_end;
+
+    // -g: append a DWARF .debug_line section plus a minimal section-header
+    // table (.debug_line + .shstrtab) so gdb/readelf can locate it. The line
+    // program uses absolute virtual addresses, so the section itself need not
+    // be loaded (sh_addr 0).
+    if !m.dbg_lines.is_empty() {
+        let mut dbg = build_debug_line(text_va, &m.dbg_files, &m.dbg_lines);
+
+        let mut shstr: Vec<u8> = vec![0];
+        shstr.extend_from_slice(b".debug_line");
+        shstr.push(0);
+        let n_debug_line = 1u32;
+        let n_shstrtab = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab");
+        shstr.push(0);
+
+        while file.len() % 8 != 0 {
+            file.push(0);
+        }
+        let dbg_off = file.len() as u64;
+        let dbg_size = dbg.len() as u64;
+        file.append(&mut dbg);
+
+        let shstr_off = file.len() as u64;
+        let shstr_size = shstr.len() as u64;
+        file.extend_from_slice(&shstr);
+
+        while file.len() % 8 != 0 {
+            file.push(0);
+        }
+        let sh_off = file.len() as u64;
+
+        push_shdr(&mut file, 0, 0, 0, 0, 0, 0); // NULL
+        push_shdr(&mut file, n_debug_line, 1, 0, dbg_off, dbg_size, 1);
+        push_shdr(&mut file, n_shstrtab, 3, 0, shstr_off, shstr_size, 1);
+
+        file[40..48].copy_from_slice(&sh_off.to_le_bytes()); // e_shoff
+        file[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        file[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        file[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+    }
+
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+// ===================== ELF32 (i386) =====================
+
+/// 32-bit x86 static executable (ET_EXEC, load base 0x08048000)
+pub fn write_elf32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    let base: u64 = 0x0804_8000;
+    let ehsize: u64 = 52;
+    let phentsize: u64 = 32;
+    let phnum: u64 = 2;
+    let hdr_size = ehsize + phentsize * phnum;
+
+    let text_va = base + align_up(hdr_size, 0x1000);
+    let rodata_va = text_va + m.text.len() as u64;
+    let seg1_end = align_up(rodata_va + m.rodata.len() as u64, 0x1000);
+    let data_va = seg1_end;
+    let bss_va = data_va + m.data.len() as u64;
+
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => text_va + off,
+            SEC_RODATA => rodata_va + off,
+            SEC_DATA => data_va + off,
+            _ => bss_va + off,
+        }
+    };
+
+    let (esec, eoff) = m
+        .sym(entry)
+        .ok_or_else(|| format!("entry symbol '{}' not found (link a crt0 first)", entry))?;
+    let entry_va = vaddr(esec, eoff);
+
+    let mut text = m.text.clone();
+    let mut rodata = m.rodata.clone();
+    let mut data = m.data.clone();
+
+    for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        let (ssec, soff) = m
+            .sym(sym)
+            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let s_addr = vaddr(ssec, soff) as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        let value = match kind {
+            FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
+            FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => {
+                return Err("AArch64 relocation used in an i386 target".to_string());
+            }
+        };
+        let buf: &mut Vec<u8> = match *sec {
+            SEC_TEXT => &mut text,
+            SEC_RODATA => &mut rodata,
+            SEC_DATA => &mut data,
+            _ => return Err("relocation in bss".to_string()),
+        };
+        let o = *off as usize;
+        match kind {
+            FixKind::Abs64 => {
+                if o + 8 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            }
+            FixKind::Abs32 | FixKind::Pc32 | FixKind::Plt32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("relocation overflow for '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => unreachable!(),
+        }
+    }
+
+    let mut file: Vec<u8> = Vec::new();
+    let mut eh = [0u8; 52];
+    eh[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    eh[4] = 1; // 32-bit
+    eh[5] = 1; // little endian
+    eh[6] = 1;
+    eh[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    eh[18..20].copy_from_slice(&3u16.to_le_bytes()); // EM_386
+    eh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    eh[24..28].copy_from_slice(&(entry_va as u32).to_le_bytes());
+    eh[28..32].copy_from_slice(&(ehsize as u32).to_le_bytes()); // e_phoff
+    eh[32..36].copy_from_slice(&0u32.to_le_bytes()); // e_shoff
+    eh[40..42].copy_from_slice(&(ehsize as u16).to_le_bytes());
+    eh[42..44].copy_from_slice(&(phentsize as u16).to_le_bytes());
+    eh[44..46].copy_from_slice(&(phnum as u16).to_le_bytes());
+    file.extend_from_slice(&eh);
+
+    let seg1_filesz = rodata_va + rodata.len() as u64 - base;
+    let seg2_filesz = data.len() as u64;
+    let seg2_memsz = bss_va + m.bss_len - data_va;
+
+    let ph = |p_type: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&p_type.to_le_bytes());
+        b[4..8].copy_from_slice(&(off as u32).to_le_bytes());
+        b[8..12].copy_from_slice(&(va as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&(va as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(filesz as u32).to_le_bytes());
+        b[20..24].copy_from_slice(&(memsz as u32).to_le_bytes());
+        b[24..28].copy_from_slice(&flags.to_le_bytes());
+        b[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+        b
+    };
+
+    file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz)); // R+X
+    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, seg2_filesz, seg2_memsz)); // RW
+
+    while file.len() as u64 % 0x1000 != 0 {
+        file.push(0);
+    }
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&rodata);
+    while (file.len() as u64) < data_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&data);
+
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+/// 32-bit ARM ELF (EM_ARM=40, EABI5 hard-float VFP).
+pub fn write_elf_arm32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    let base: u64 = 0x0001_0000;
+    let ehsize: u64 = 52;
+    let phentsize: u64 = 32;
+    let phnum: u64 = 2;
+    let hdr_size = ehsize + phentsize * phnum;
+
+    let text_va = base + align_up(hdr_size, 0x1000);
+    let rodata_va = text_va + m.text.len() as u64;
+    // The data/stack segment starts at 1 MiB: the 1 MiB __rcc_stack bss reserved by crt must not be packed
+    // into the low addresses right after the text, otherwise in the 32-bit low image the bss wraps around and overlaps the RX text segment addresses.
+    let data_va: u64 = 0x100000;
+    let bss_va = data_va + m.data.len() as u64;
+
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => text_va + off,
+            SEC_RODATA => rodata_va + off,
+            SEC_DATA => data_va + off,
+            _ => bss_va + off,
+        }
+    };
+
+    let (esec, eoff) = m
+        .sym(entry)
+        .ok_or_else(|| format!("entry symbol '{}' not found (link a crt0 first)", entry))?;
+    let entry_va = vaddr(esec, eoff);
+
+    let mut text = m.text.clone();
+    let mut rodata = m.rodata.clone();
+    let mut data = m.data.clone();
+
+    for f in m.fixups.iter() {
+        let (sec, off, sym, kind, addend) = f;
+        let (ssec, soff) = m
+            .sym(sym)
+            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let s_addr = vaddr(ssec, soff) as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        match kind {
+            FixKind::Abs32 | FixKind::Abs64 => {
+                let buf: &mut Vec<u8> = match *sec {
+                    SEC_TEXT => &mut text,
+                    SEC_RODATA => &mut rodata,
+                    SEC_DATA => &mut data,
+                    _ => return Err("relocation in bss".to_string()),
+                };
+                let o = *off as usize;
+                if *kind == FixKind::Abs32 {
+                    if o + 4 > buf.len() {
+                        return Err("relocation out of range".to_string());
+                    }
+                    buf[o..o + 4].copy_from_slice(&(s_addr as i32).to_le_bytes());
+                } else if o + 8 <= buf.len() {
+                    buf[o..o + 8].copy_from_slice(&(s_addr as u64).to_le_bytes());
+                }
+            }
+            FixKind::ArmCall24 => {
+                let offset = s_addr - (p_addr + 8);
+                if offset % 4 != 0 || offset.abs() > (1 << 25) {
+                    return Err(format!("ARM call out of range to '{}'", sym));
+                }
+                let imm = ((offset / 4) as u32) & 0x00FFFFFF;
+                let o = *off as usize;
+                let word = u32::from_le_bytes(text[o..o + 4].try_into().unwrap());
+                let nw = (word & 0xFF000000) | imm;
+                text[o..o + 4].copy_from_slice(&nw.to_le_bytes());
+            }
+            FixKind::ArmAddr16 => {
+                let o = *off as usize;
+                let w0 = u32::from_le_bytes(text[o..o + 4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(text[o + 4..o + 8].try_into().unwrap());
+                let low = (s_addr as u32) & 0xFFFF;
+                let high = ((s_addr as u32) >> 16) & 0xFFFF;
+                let n0 = (w0 & 0xFFF0F000) | ((low >> 12) << 16) | (low & 0xFFF);
+                let n1 = (w1 & 0xFFF0F000) | ((high >> 12) << 16) | (high & 0xFFF);
+                text[o..o + 4].copy_from_slice(&n0.to_le_bytes());
+                text[o + 4..o + 8].copy_from_slice(&n1.to_le_bytes());
+            }
+            _ => return Err("unsupported relocation kind for ARMv7 target".to_string()),
+        }
+    }
+
+    let mut file: Vec<u8> = Vec::new();
+    let mut eh = [0u8; 52];
+    eh[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    eh[4] = 1; // 32-bit
+    eh[5] = 1; // little endian
+    eh[6] = 1;
+    eh[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    eh[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    eh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    eh[24..28].copy_from_slice(&(entry_va as u32).to_le_bytes());
+    eh[28..32].copy_from_slice(&(ehsize as u32).to_le_bytes()); // e_phoff
+    eh[32..36].copy_from_slice(&0u32.to_le_bytes()); // e_shoff
+    // e_flags: EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD
+    eh[36..40].copy_from_slice(&0x0500_0400u32.to_le_bytes());
+    eh[40..42].copy_from_slice(&(ehsize as u16).to_le_bytes());
+    eh[42..44].copy_from_slice(&(phentsize as u16).to_le_bytes());
+    eh[44..46].copy_from_slice(&(phnum as u16).to_le_bytes());
+    file.extend_from_slice(&eh);
+
+    let seg1_filesz = rodata_va + rodata.len() as u64 - base;
+    let seg2_filesz = data.len() as u64;
+    let seg2_memsz = bss_va + m.bss_len - data_va;
+
+    let ph = |p_type: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&p_type.to_le_bytes());
+        b[4..8].copy_from_slice(&(off as u32).to_le_bytes());
+        b[8..12].copy_from_slice(&(va as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&(va as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(filesz as u32).to_le_bytes());
+        b[20..24].copy_from_slice(&(memsz as u32).to_le_bytes());
+        b[24..28].copy_from_slice(&flags.to_le_bytes());
+        b[28..32].copy_from_slice(&0x1000u32.to_le_bytes());
+        b
+    };
+
+    file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz)); // R+X
+    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, seg2_filesz, seg2_memsz)); // RW
+
+    while file.len() as u64 % 0x1000 != 0 {
+        file.push(0);
+    }
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&rodata);
+    while (file.len() as u64) < data_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&data);
+
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+// ===================== PE32+ (Windows) =====================
+
+pub const SEC_IDATA: u8 = 4;
+
+const IMPORTS: [&str; 10] = [
+    "ExitProcess",
+    "GetStdHandle",
+    "WriteFile",
+    "ReadFile",
+    "CreateFileA",
+    "CloseHandle",
+    "FlushFileBuffers",
+    "Sleep",
+    "DeleteFileA",
+    "MoveFileA",
+];
+
+fn rva_align(v: u64, a: u64) -> u64 {
+    align_up(v, a)
+}
+
+/// Build the import directory. When `pe32` is true the thunk entries are 32-bit (PE32), otherwise 64-bit (PE32+).
+/// `dll_name` is the DLL name recorded in the import descriptor.
+fn build_idata(
+    idata_rva: u64,
+    pe32: bool,
+    dll_name: &str,
+) -> (Vec<u8>, Vec<(String, u64)>, u64) {
+    let n = IMPORTS.len();
+    let ent = if pe32 { 4u64 } else { 8 };
+    // Two import descriptor slots: the first is the real descriptor, the second is all zeros acting as
+    // the list terminator; without it the loader misreads ILT/IAT bytes as the next descriptor's DLL name.
+    let desc_off: u64 = 0;
+    let ilt_off: u64 = 40;
+    let iat_off: u64 = ilt_off + (n as u64 + 1) * ent;
+    let mut hn_off: u64 = iat_off + (n as u64 + 1) * ent;
+
+    let mut hint_names: Vec<(u64, Vec<u8>)> = Vec::new();
+    for name in IMPORTS.iter() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        if b.len() % 2 == 1 {
+            b.push(0);
+        }
+        hint_names.push((hn_off, b));
+        hn_off += hint_names.last().unwrap().1.len() as u64;
+    }
+    let dll_off = hn_off;
+    let mut dll = dll_name.as_bytes().to_vec();
+    dll.push(0);
+
+    let total = (dll_off + dll.len() as u64) as usize;
+    let mut buf = vec![0u8; total];
+
+    // Import descriptor
+    let put32 = |buf: &mut Vec<u8>, off: u64, v: u32| {
+        let o = off as usize;
+        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put_ent = |buf: &mut Vec<u8>, off: u64, v: u64| {
+        let o = off as usize;
+        if pe32 {
+            buf[o..o + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        } else {
+            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put32(&mut buf, desc_off, (idata_rva + ilt_off) as u32);
+    put32(&mut buf, desc_off + 12, (idata_rva + dll_off) as u32);
+    put32(&mut buf, desc_off + 16, (idata_rva + iat_off) as u32);
+
+    let mut iat_syms: Vec<(String, u64)> = Vec::new();
+    for (i, (hn, _)) in hint_names.iter().enumerate() {
+        let ent_addr = (idata_rva + hn) as u64;
+        put_ent(&mut buf, ilt_off + (i as u64) * ent, ent_addr);
+        put_ent(&mut buf, iat_off + (i as u64) * ent, ent_addr);
+        iat_syms.push((IMPORTS[i].to_string(), iat_off + (i as u64) * ent));
+    }
+    for (off, bytes) in hint_names.iter() {
+        let o = *off as usize;
+        buf[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+    let o = dll_off as usize;
+    buf[o..o + dll.len()].copy_from_slice(&dll);
+    (buf, iat_syms, iat_off)
+}
+
+pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    let image_base: u64 = 0x140000000;
+    let sec_align: u64 = 0x1000;
+    let file_align: u64 = 0x200;
+
+    let _placeholder = 0u64;
+    let nsec = 3usize;
+    let hdr_size = 0x40 + 4 + 20 + 240 + (nsec as u64 * 40);
+    let size_of_headers = rva_align(hdr_size, file_align);
+
+    let text_rva = sec_align;
+    // The .text section holds both code and read-only data, so the raw size must count both,
+    // otherwise the later resize would truncate rodata (string constants)
+    let text_raw_size = rva_align((m.text.len() + m.rodata.len()) as u64, file_align).max(file_align);
+    // Note: rodata is appended to the end of .text, so .data's RVA must skip rodata,
+    // otherwise .data's virtual address would cover the string constants (manifesting as printf printing nothing)
+    let text_vsize = (m.text.len() + m.rodata.len()) as u64;
+    let data_rva = rva_align(text_rva + text_vsize, sec_align);
+    let data_raw_size = rva_align(m.data.len() as u64, file_align);
+    let data_vsize = m.data.len() as u64 + m.bss_len;
+    let idata_rva = rva_align(data_rva + data_vsize.max(1), sec_align);
+
+    let (idata, iat_syms, iat_off) = build_idata(idata_rva, false, "kernel32.dll");
+    let idata_raw_size = rva_align(idata.len() as u64, file_align).max(file_align);
+    let image_size = rva_align(idata_rva + idata.len() as u64, sec_align);
+
+    // add the IAT symbols
+    let mut syms = m.syms.clone();
+    for (name, off) in iat_syms.iter() {
+        syms.insert(name.clone(), (SEC_IDATA, *off));
+    }
+
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => image_base + text_rva + off,
+            SEC_RODATA => image_base + text_rva + m.text.len() as u64 + off,
+            SEC_DATA => image_base + data_rva + off,
+            SEC_BSS => image_base + data_rva + m.data.len() as u64 + off,
+            _ => image_base + idata_rva + off,
+        }
+    };
+
+    let (esec, eoff) = syms
+        .get(entry)
+        .copied()
+        .ok_or_else(|| format!("entry '{}' not found", entry))?;
+    if esec != SEC_TEXT {
+        return Err("entry point must be code".to_string());
+    }
+    let entry_rva = text_rva + eoff;
+
+    // merge text/rodata into one section (rodata immediately follows text)
+    let mut text = m.text.clone();
+    text.extend_from_slice(&m.rodata);
+    text.resize(text_raw_size as usize, 0);
+    let mut data = m.data.clone();
+    if data_raw_size > 0 {
+        data.resize(data_raw_size as usize, 0);
+    }
+
+    for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        let (ssec, soff) = syms
+            .get(sym)
+            .copied()
+            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let s_addr = vaddr(ssec, soff) as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        let value = match kind {
+            FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
+            FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => s_addr + addend,
+        };
+        let buf: &mut Vec<u8> = match *sec {
+            SEC_TEXT | SEC_RODATA => &mut text,
+            SEC_DATA => &mut data,
+            _ => return Err("relocation in bss/idata".to_string()),
+        };
+        let o = *off as usize;
+        match kind {
+            FixKind::Abs64 => {
+                if o + 8 > buf.len() {
+                    return Err("reloc out of range".to_string());
+                }
+                buf[o..o + 8].copy_from_slice(&(value as u64).to_le_bytes());
+            }
+            FixKind::Pc32 | FixKind::Plt32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("reloc overflow '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("reloc out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::Abs32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("reloc overflow '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("reloc out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => {
+                return Err("AArch64 relocation used in a PE target".to_string());
+            }
+        }
+    }
+
+    let mut f: Vec<u8> = Vec::new();
+    // DOS header
+    let mut dos = [0u8; 0x40];
+    dos[0] = b'M';
+    dos[1] = b'Z';
+    dos[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    f.extend_from_slice(&dos);
+    f.extend_from_slice(b"PE\0\0");
+
+    // COFF header
+    let coff_off = f.len();
+    f.extend_from_slice(&0x8664u16.to_le_bytes()); // machine AMD64
+    f.extend_from_slice(&(nsec as u16).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+    f.extend_from_slice(&0u32.to_le_bytes()); // symtab
+    f.extend_from_slice(&0u32.to_le_bytes()); // nsyms
+    f.extend_from_slice(&240u16.to_le_bytes()); // optional header size
+    f.extend_from_slice(&0x0022u16.to_le_bytes()); // characteristics: exec | large addr
+
+    // Optional header
+    let opt_off = f.len();
+    let mut opt = vec![0u8; 240];
+    let p16 = |b: &mut Vec<u8>, o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let p32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let p64 = |b: &mut Vec<u8>, o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    p16(&mut opt, 0x00, 0x20B); // PE32+
+    opt[0x02] = 1;
+    p32(&mut opt, 0x04, text_raw_size as u32);
+    p32(&mut opt, 0x08, (data_raw_size + idata_raw_size) as u32);
+    p32(&mut opt, 0x0C, 0);
+    p32(&mut opt, 0x10, entry_rva as u32);
+    p32(&mut opt, 0x14, text_rva as u32);
+    p64(&mut opt, 0x18, image_base);
+    p32(&mut opt, 0x20, sec_align as u32);
+    p32(&mut opt, 0x24, file_align as u32);
+    p16(&mut opt, 0x28, 6);
+    p16(&mut opt, 0x2A, 0);
+    p16(&mut opt, 0x2C, 0);
+    p16(&mut opt, 0x2E, 0);
+    p16(&mut opt, 0x30, 6);
+    p16(&mut opt, 0x32, 0);
+    p32(&mut opt, 0x34, 0);
+    p32(&mut opt, 0x38, image_size as u32);
+    p32(&mut opt, 0x3C, size_of_headers as u32);
+    p32(&mut opt, 0x40, 0);
+    p16(&mut opt, 0x44, 3); // console
+    p16(&mut opt, 0x46, 0x8100); // no relocation table, disable ASLR
+    p64(&mut opt, 0x48, 0x100000);
+    p64(&mut opt, 0x50, 0x1000);
+    p64(&mut opt, 0x58, 0x100000);
+    p64(&mut opt, 0x60, 0x1000);
+    p32(&mut opt, 0x68, 0);
+    p32(&mut opt, 0x6C, 16);
+    // data directories: [1] import, [12] IAT
+    let dd = 0x70;
+    p32(&mut opt, dd + 8, idata_rva as u32);
+    p32(&mut opt, dd + 12, 40u32);
+    p32(&mut opt, dd + 12 * 8, (idata_rva + iat_off) as u32);
+    p32(&mut opt, dd + 12 * 8 + 4, (IMPORTS.len() as u32 + 1) * 8);
+    f.extend_from_slice(&opt);
+
+    // Section headers
+    let mut sec_hdrs = Vec::new();
+    let mk = |name: &str, vsize: u64, rva: u64, rawsize: u64, rawptr: u64, chars: u32| -> Vec<u8> {
+        let mut b = vec![0u8; 40];
+        let nb = name.as_bytes();
+        b[..nb.len().min(8)].copy_from_slice(&nb[..nb.len().min(8)]);
+        b[8..12].copy_from_slice(&(vsize as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&(rva as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(rawsize as u32).to_le_bytes());
+        b[20..24].copy_from_slice(&(rawptr as u32).to_le_bytes());
+        b[36..40].copy_from_slice(&chars.to_le_bytes());
+        b
+    };
+    let text_raw_ptr = size_of_headers;
+    let data_raw_ptr = text_raw_ptr + text_raw_size;
+    let idata_raw_ptr = data_raw_ptr + data_raw_size;
+    sec_hdrs.extend_from_slice(&mk(
+        ".text",
+        text_vsize,
+        text_rva,
+        text_raw_size,
+        text_raw_ptr,
+        0x60000020,
+    ));
+    sec_hdrs.extend_from_slice(&mk(
+        ".data",
+        data_vsize,
+        data_rva,
+        data_raw_size,
+        data_raw_ptr,
+        0xC0000040,
+    ));
+    sec_hdrs.extend_from_slice(&mk(
+        ".idata",
+        idata.len() as u64,
+        idata_rva,
+        idata_raw_size,
+        idata_raw_ptr,
+        // Must be writable: the loader patches the resolved function
+        // addresses into the IAT. Wine writes anyway even into a read-only
+        // section (which is why this looked fine under wine for so long), but
+        // real Windows cannot patch it, so the first call *IAT jumps into the
+        // name table: the program exits instantly with no output at all.
+        0xC0000040,
+    ));
+    f.extend_from_slice(&sec_hdrs);
+    let _ = coff_off;
+    let _ = opt_off;
+
+    while (f.len() as u64) < size_of_headers {
+        f.push(0);
+    }
+    f.extend_from_slice(&text);
+    f.extend_from_slice(&data);
+    f.extend_from_slice(&idata);
+    while f.len() as u64 % file_align != 0 {
+        f.push(0);
+    }
+
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    Ok(())
+}
+
+/// Write a 32-bit Windows PE32 executable (machine 0x14C, optional header magic
+/// 0x10B, 32-bit ImageBase / stack/heap fields, 4-byte IAT entries). The import table goes
+/// through msvcrt.dll (whose exports forward to kernel32); section characteristics match PE32+.
+pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    let image_base: u64 = 0x00400000;
+    let sec_align: u64 = 0x1000;
+    let file_align: u64 = 0x200;
+
+    let nsec = 3usize;
+    let opt_size: u64 = 0xE0; // PE32 optional header: 0x60 + 16*8
+    let hdr_size = 0x40 + 4 + 20 + opt_size + (nsec as u64 * 40);
+    let size_of_headers = rva_align(hdr_size, file_align);
+
+    let text_rva = sec_align;
+    let text_raw_size = rva_align((m.text.len() + m.rodata.len()) as u64, file_align).max(file_align);
+    let text_vsize = (m.text.len() + m.rodata.len()) as u64;
+    let data_rva = rva_align(text_rva + text_vsize, sec_align);
+    let data_raw_size = rva_align(m.data.len() as u64, file_align);
+    let data_vsize = m.data.len() as u64 + m.bss_len;
+    let idata_rva = rva_align(data_rva + data_vsize.max(1), sec_align);
+
+    // All 8 imported functions are kernel32 APIs; wine 6.0's msvcrt.dll does not implement these
+    // forwarding stubs, so they cannot be resolved via msvcrt, hence import directly from kernel32.dll.
+    let (idata, iat_syms, iat_off) = build_idata(idata_rva, true, "kernel32.dll");
+    let idata_raw_size = rva_align(idata.len() as u64, file_align).max(file_align);
+    let image_size = rva_align(idata_rva + idata.len() as u64, sec_align);
+
+    let mut syms = m.syms.clone();
+    for (name, off) in iat_syms.iter() {
+        syms.insert(name.clone(), (SEC_IDATA, *off));
+    }
+
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => image_base + text_rva + off,
+            SEC_RODATA => image_base + text_rva + m.text.len() as u64 + off,
+            SEC_DATA => image_base + data_rva + off,
+            SEC_BSS => image_base + data_rva + m.data.len() as u64 + off,
+            _ => image_base + idata_rva + off,
+        }
+    };
+
+    let (esec, eoff) = syms
+        .get(entry)
+        .copied()
+        .ok_or_else(|| format!("entry '{}' not found", entry))?;
+    if esec != SEC_TEXT {
+        return Err("entry point must be code".to_string());
+    }
+    let entry_rva = text_rva + eoff;
+
+    // merge text/rodata into one section (rodata immediately follows text)
+    let mut text = m.text.clone();
+    text.extend_from_slice(&m.rodata);
+    text.resize(text_raw_size as usize, 0);
+    let mut data = m.data.clone();
+    if data_raw_size > 0 {
+        data.resize(data_raw_size as usize, 0);
+    }
+
+    for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        let (ssec, soff) = syms
+            .get(sym)
+            .copied()
+            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let s_addr = vaddr(ssec, soff) as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        let value = match kind {
+            FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
+            FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => {
+                return Err("AArch64 relocation used in a PE32 target".to_string());
+            }
+        };
+        let buf: &mut Vec<u8> = match *sec {
+            SEC_TEXT | SEC_RODATA => &mut text,
+            SEC_DATA => &mut data,
+            _ => return Err("relocation in bss/idata".to_string()),
+        };
+        let o = *off as usize;
+        match kind {
+            FixKind::Abs64 => {
+                return Err("64-bit relocation used in a PE32 target".to_string());
+            }
+            FixKind::Pc32 | FixKind::Plt32 | FixKind::Abs32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("reloc overflow '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("reloc out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
+            FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => unreachable!(),
+        }
+    }
+
+    let mut f: Vec<u8> = Vec::new();
+    // DOS header
+    let mut dos = [0u8; 0x40];
+    dos[0] = b'M';
+    dos[1] = b'Z';
+    dos[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    f.extend_from_slice(&dos);
+    f.extend_from_slice(b"PE\0\0");
+
+    // COFF header
+    f.extend_from_slice(&0x014Cu16.to_le_bytes()); // machine i386
+    f.extend_from_slice(&(nsec as u16).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes()); // timestamp
+    f.extend_from_slice(&0u32.to_le_bytes()); // symtab
+    f.extend_from_slice(&0u32.to_le_bytes()); // nsyms
+    f.extend_from_slice(&(opt_size as u16).to_le_bytes()); // optional header size
+    f.extend_from_slice(&0x0022u16.to_le_bytes()); // characteristics: exec | stripped
+
+    // Optional header (PE32)
+    let mut opt = vec![0u8; opt_size as usize];
+    let p16 = |b: &mut Vec<u8>, o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let p32 = |b: &mut Vec<u8>, o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    p16(&mut opt, 0x00, 0x10B); // PE32
+    opt[0x02] = 1;
+    p32(&mut opt, 0x04, text_raw_size as u32);
+    p32(&mut opt, 0x08, (data_raw_size + idata_raw_size) as u32);
+    p32(&mut opt, 0x0C, 0);
+    p32(&mut opt, 0x10, entry_rva as u32);
+    p32(&mut opt, 0x14, text_rva as u32);
+    p32(&mut opt, 0x18, data_rva as u32); // BaseOfData (PE32 only)
+    p32(&mut opt, 0x1C, image_base as u32); // ImageBase (32-bit)
+    p32(&mut opt, 0x20, sec_align as u32);
+    p32(&mut opt, 0x24, file_align as u32);
+    p16(&mut opt, 0x28, 6);
+    p16(&mut opt, 0x2A, 0);
+    p16(&mut opt, 0x2C, 0);
+    p16(&mut opt, 0x2E, 0);
+    p16(&mut opt, 0x30, 6);
+    p16(&mut opt, 0x32, 0);
+    p32(&mut opt, 0x34, 0);
+    p32(&mut opt, 0x38, image_size as u32);
+    p32(&mut opt, 0x3C, size_of_headers as u32);
+    p32(&mut opt, 0x40, 0);
+    p16(&mut opt, 0x44, 3); // console
+    p16(&mut opt, 0x46, 0x8100); // no relocations, NX compatible
+    p32(&mut opt, 0x48, 0x100000); // SizeOfStackReserve
+    p32(&mut opt, 0x4C, 0x1000); // SizeOfStackCommit
+    p32(&mut opt, 0x50, 0x100000); // SizeOfHeapReserve
+    p32(&mut opt, 0x54, 0x1000); // SizeOfHeapCommit
+    p32(&mut opt, 0x58, 0); // LoaderFlags
+    p32(&mut opt, 0x5C, 16); // NumberOfRvaAndSizes
+    // data directories: [1] import, [12] IAT
+    let dd = 0x60;
+    p32(&mut opt, dd + 8, idata_rva as u32);
+    p32(&mut opt, dd + 12, 20u32);
+    p32(&mut opt, dd + 12 * 8, (idata_rva + iat_off) as u32);
+    p32(&mut opt, dd + 12 * 8 + 4, (IMPORTS.len() as u32 + 1) * 4);
+    f.extend_from_slice(&opt);
+
+    // Section headers
+    let mk = |name: &str, vsize: u64, rva: u64, rawsize: u64, rawptr: u64, chars: u32| -> Vec<u8> {
+        let mut b = vec![0u8; 40];
+        let nb = name.as_bytes();
+        b[..nb.len().min(8)].copy_from_slice(&nb[..nb.len().min(8)]);
+        b[8..12].copy_from_slice(&(vsize as u32).to_le_bytes());
+        b[12..16].copy_from_slice(&(rva as u32).to_le_bytes());
+        b[16..20].copy_from_slice(&(rawsize as u32).to_le_bytes());
+        b[20..24].copy_from_slice(&(rawptr as u32).to_le_bytes());
+        b[36..40].copy_from_slice(&chars.to_le_bytes());
+        b
+    };
+    let text_raw_ptr = size_of_headers;
+    let data_raw_ptr = text_raw_ptr + text_raw_size;
+    let idata_raw_ptr = data_raw_ptr + data_raw_size;
+    let mut sec_hdrs = Vec::new();
+    sec_hdrs.extend_from_slice(&mk(
+        ".text",
+        text_vsize,
+        text_rva,
+        text_raw_size,
+        text_raw_ptr,
+        0x60000020,
+    ));
+    sec_hdrs.extend_from_slice(&mk(
+        ".data",
+        data_vsize,
+        data_rva,
+        data_raw_size,
+        data_raw_ptr,
+        0xC0000040,
+    ));
+    sec_hdrs.extend_from_slice(&mk(
+        ".idata",
+        idata.len() as u64,
+        idata_rva,
+        idata_raw_size,
+        idata_raw_ptr,
+        // Writable: the loader patches resolved addresses into the IAT.
+        0xC0000040,
+    ));
+    f.extend_from_slice(&sec_hdrs);
+
+    while (f.len() as u64) < size_of_headers {
+        f.push(0);
+    }
+    f.extend_from_slice(&text);
+    f.extend_from_slice(&data);
+    f.extend_from_slice(&idata);
+    while f.len() as u64 % file_align != 0 {
+        f.push(0);
+    }
+
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    Ok(())
+}
+
+/// Write a single Object as an ELF64 **relocatable object file** (ET_REL),
+/// for consumption by gcc/ld/our own linker. `rcc -c` goes through this path, no external assembler needed.
+pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
+    // section indices: 0=NULL 1=.text 2=.rodata 3=.data 4=.bss 5=.symtab 6=.strtab
+    //         7=.shstrtab 8=.rela.text 9=.rela.rodata 10=.rela.data 11=.note.GNU-stack
+    let mut shstr: Vec<u8> = vec![0];
+    let mut add_shname = |s: &mut Vec<u8>, n: &str| -> u32 {
+        let off = s.len() as u32;
+        s.extend_from_slice(n.as_bytes());
+        s.push(0);
+        off
+    };
+    let n_text = add_shname(&mut shstr, ".text");
+    let n_rodata = add_shname(&mut shstr, ".rodata");
+    let n_data = add_shname(&mut shstr, ".data");
+    let n_bss = add_shname(&mut shstr, ".bss");
+    let n_symtab = add_shname(&mut shstr, ".symtab");
+    let n_strtab = add_shname(&mut shstr, ".strtab");
+    let n_shstrtab = add_shname(&mut shstr, ".shstrtab");
+    let n_rela_text = add_shname(&mut shstr, ".rela.text");
+    let n_rela_rodata = add_shname(&mut shstr, ".rela.rodata");
+    let n_rela_data = add_shname(&mut shstr, ".rela.data");
+    let n_note = add_shname(&mut shstr, ".note.GNU-stack");
+
+    // symbol table: locals first, globals after (required by ELF), and undefined symbols last
+    let mut strtab: Vec<u8> = vec![0];
+    let mut add_str = |s: &mut Vec<u8>, n: &str| -> u32 {
+        let off = s.len() as u32;
+        s.extend_from_slice(n.as_bytes());
+        s.push(0);
+        off
+    };
+
+    let mut locals: Vec<(&String, u8, u64)> = Vec::new();
+    let mut globals: Vec<(&String, u8, u64)> = Vec::new();
+    for (name, (sec, off)) in obj.labels.iter() {
+        if obj.globals.contains(name) {
+            globals.push((name, *sec, *off));
+        } else {
+            locals.push((name, *sec, *off));
+        }
+    }
+    let mut undef: Vec<&String> = obj
+        .fixups
+        .iter()
+        .filter(|f| !obj.labels.contains_key(&f.sym))
+        .map(|f| &f.sym)
+        .collect();
+    undef.sort();
+    undef.dedup();
+
+    let mut idx: BTreeMap<String, u32> = BTreeMap::new();
+    let mut symtab: Vec<u8> = vec![0u8; 24]; // empty symbol
+    let mut next = 1u32;
+    let mut emit_sym = |symtab: &mut Vec<u8>, strtab: &mut Vec<u8>, add_str: &mut dyn FnMut(&mut Vec<u8>, &str) -> u32, name: &str, bind: u8, sec: u8, off: u64, shndx: u16| {
+        let no = add_str(strtab, name);
+        let ty = if sec == SEC_TEXT { 2u8 } else { 1u8 }; // FUNC / OBJECT
+        let mut e = Vec::with_capacity(24);
+        e.extend_from_slice(&no.to_le_bytes());
+        e.push((bind << 4) | ty);
+        e.push(0);
+        e.extend_from_slice(&shndx.to_le_bytes());
+        e.extend_from_slice(&off.to_le_bytes());
+        e.extend_from_slice(&0u64.to_le_bytes());
+        symtab.extend_from_slice(&e);
+        let _ = off;
+    };
+    for (name, sec, off) in locals.iter() {
+        idx.insert((*name).clone(), next);
+        next += 1;
+        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 0, *sec, *off, *sec as u16 + 1);
+    }
+    let first_global = next;
+    for (name, sec, off) in globals.iter() {
+        idx.insert((*name).clone(), next);
+        next += 1;
+        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, *sec, *off, *sec as u16 + 1);
+    }
+    for name in undef.iter() {
+        idx.insert((*name).clone(), next);
+        next += 1;
+        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, 255, 0, 0);
+    }
+
+    // relocations: PC32 → R_X86_64_PC32(2), Abs64 → R_X86_64_64(1)
+    let mut rela: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for f in obj.fixups.iter() {
+        let si = match idx.get(&f.sym) {
+            Some(v) => *v as u64,
+            None => return Err(format!("internal: missing symbol '{}'", f.sym)),
+        };
+        let (ty, add) = match f.kind {
+            FixKind::Abs64 => (1u64, f.addend),
+            FixKind::Abs32 => (10u64, f.addend), // R_X86_64_32
+            FixKind::Pc32 => (2u64, f.addend - 4), // in ELF the P points at the field start
+            FixKind::Plt32 => (4u64, f.addend - 4), // R_X86_64_PLT32, PIE-friendly
+            FixKind::A64Call26 => (283u64, f.addend), // R_AARCH64_CALL26
+            FixKind::A64AdrpHi21 => (275u64, f.addend), // R_AARCH64_ADR_PREL_PG_HI21
+            FixKind::A64AddLo12 => (277u64, f.addend), // R_AARCH64_ADD_ABS_LO12_NC
+            FixKind::ArmCall24 | FixKind::ArmAddr16 => {
+                return Err("ARM relocation used in an x86-64 object".to_string())
+            }
+        };
+        let slot = match f.sec {
+            SEC_TEXT => 0,
+            SEC_RODATA => 1,
+            SEC_DATA => 2,
+            _ => return Err("relocation in .bss".to_string()),
+        };
+        rela[slot].extend_from_slice(&f.off.to_le_bytes());
+        rela[slot].extend_from_slice(&((si << 32) | ty).to_le_bytes());
+        rela[slot].extend_from_slice(&add.to_le_bytes());
+    }
+
+    // write the file: section headers last
+    let mut f: Vec<u8> = vec![0u8; 64];
+    let mut sh: Vec<[u64; 10]> = Vec::new(); // type, flags, addr, off, size, link, info, align, entsize, name
+    let mut push_sec = |sh: &mut Vec<[u64; 10]>, name: u32, ty: u64, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
+        sh.push([name as u64, ty, flags, 0, off, size, link as u64, info as u64, align, entsize]);
+    };
+    push_sec(&mut sh, 0, 0, 0, 0, 0, 0, 0, 0, 0); // NULL
+
+    let align_to = |f: &mut Vec<u8>, a: u64| {
+        while (f.len() as u64) % a != 0 {
+            f.push(0);
+        }
+    };
+
+    let off_text = f.len() as u64;
+    f.extend_from_slice(&obj.text);
+    push_sec(&mut sh, n_text, 1, 6, off_text, obj.text.len() as u64, 0, 0, 16, 0);
+
+    align_to(&mut f, 8);
+    let off_rodata = f.len() as u64;
+    f.extend_from_slice(&obj.rodata);
+    push_sec(&mut sh, n_rodata, 1, 2, off_rodata, obj.rodata.len() as u64, 0, 0, 8, 0);
+
+    align_to(&mut f, 8);
+    let off_data = f.len() as u64;
+    f.extend_from_slice(&obj.data);
+    push_sec(&mut sh, n_data, 1, 3, off_data, obj.data.len() as u64, 0, 0, 8, 0);
+
+    // .bss occupies no file space; only its size is reported
+    let off_bss = f.len() as u64;
+    push_sec(&mut sh, n_bss, 8, 3, off_bss, obj.bss.len() as u64, 0, 0, 16, 0);
+
+    align_to(&mut f, 8);
+    let off_symtab = f.len() as u64;
+    f.extend_from_slice(&symtab);
+    push_sec(&mut sh, n_symtab, 2, 0, off_symtab, symtab.len() as u64, 6, first_global, 8, 24);
+
+    let off_strtab = f.len() as u64;
+    f.extend_from_slice(&strtab);
+    push_sec(&mut sh, n_strtab, 3, 0, off_strtab, strtab.len() as u64, 0, 0, 1, 0);
+
+    let off_shstr = f.len() as u64;
+    f.extend_from_slice(&shstr);
+    push_sec(&mut sh, n_shstrtab, 3, 0, off_shstr, shstr.len() as u64, 0, 0, 1, 0);
+
+    // the three .rela sections: their sh_link points at symtab(5), sh_info points at the relocated section
+    let mut rela_offsets = [0u64; 3];
+    let mut rela_names = [n_rela_text, n_rela_rodata, n_rela_data];
+    let mut rela_targets = [1u32, 2, 3];
+    for i in 0..3 {
+        align_to(&mut f, 8);
+        rela_offsets[i] = f.len() as u64;
+        f.extend_from_slice(&rela[i]);
+        let name = rela_names[i];
+        push_sec(&mut sh, name, 4, 0, rela_offsets[i], rela[i].len() as u64, 5, rela_targets[i], 8, 24);
+    }
+
+    let _ = &mut rela_names;
+
+    let off_note = f.len() as u64;
+    push_sec(&mut sh, n_note, 1, 0, off_note, 0, 0, 0, 1, 0);
+
+    align_to(&mut f, 8);
+    let sh_off = f.len() as u64;
+    for e in sh.iter() {
+        f.extend_from_slice(&(e[0] as u32).to_le_bytes()); // sh_name
+        f.extend_from_slice(&(e[1] as u32).to_le_bytes()); // sh_type
+        f.extend_from_slice(&e[2].to_le_bytes()); // sh_flags
+        f.extend_from_slice(&e[3].to_le_bytes()); // sh_addr
+        f.extend_from_slice(&e[4].to_le_bytes()); // sh_offset
+        f.extend_from_slice(&e[5].to_le_bytes()); // sh_size
+        f.extend_from_slice(&(e[6] as u32).to_le_bytes()); // sh_link
+        f.extend_from_slice(&(e[7] as u32).to_le_bytes()); // sh_info
+        f.extend_from_slice(&e[8].to_le_bytes()); // sh_addralign
+        f.extend_from_slice(&e[9].to_le_bytes()); // sh_entsize
+    }
+
+    // ELF header
+    f[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    f[4] = 2;
+    f[5] = 1;
+    f[6] = 1;
+    f[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+    f[18..20].copy_from_slice(&0x3Eu16.to_le_bytes());
+    f[20..24].copy_from_slice(&1u32.to_le_bytes());
+    f[40..48].copy_from_slice(&sh_off.to_le_bytes()); // e_shoff
+    f[48..52].copy_from_slice(&0u32.to_le_bytes()); // e_flags
+    f[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    f[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    f[60..62].copy_from_slice(&(sh.len() as u16).to_le_bytes()); // e_shnum
+    f[62..64].copy_from_slice(&7u16.to_le_bytes()); // e_shstrndx
+
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    Ok(())
+}

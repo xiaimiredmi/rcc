@@ -1,0 +1,6 @@
+rcc 1.4.6 (build 2026-12-13) regression - win32 PE32
+Runner: SKIP - sandbox has no libwine:i386 / wine32.
+Result: SKIP all cases. The PE32 product was compiled and linked only
+(i686-w64-mingw32-gcc with /tmp/ghn.o GetHostNameW stub); it was not executed
+in this environment. No pass/fail tally is recorded for win32.
+(Per-case tally from closure_evidence_146.json; compiler not rerun this round.)

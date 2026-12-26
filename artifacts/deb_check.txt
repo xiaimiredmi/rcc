@@ -1,0 +1,37 @@
+# deb audit - rcc 1.4.6-1 (4 packages, 1.4.6 repack)
+
+Control:
+  amd64  Version: 1.4.6-1  Architecture: amd64
+  arm64  Version: 1.4.6-1  Architecture: arm64
+  armhf  Version: 1.4.6-1  Architecture: armhf
+  i386   Version: 1.4.6-1  Architecture: i386
+
+Layout (every arch):
+  /usr/bin/rcc                       symlink -> /usr/lib/rcc/1.4.6/rcc
+  /usr/lib/rcc/1.4.6/rcc             real binary, executable 0755, statically linked
+  /usr/lib/rcc/1.4.6/include/*.h    headers next to the binary
+
+postinst:
+  KEEP="/usr/lib/rcc/1.4.6"; loops /usr/lib/rcc/* and removes every older
+  version folder, keeps only the 1.4.6 tree. Control and postinst contain no
+  1.4.5 reference.
+
+Inner binary (fresh cargo target outputs, extracted from deb):
+  amd64  ELF 64-bit x86-64, 2,710,640 bytes, 0755,
+         md5 46ff49988936669f245aebe4c9e8ec2f
+         sha256 2e9b8f904d39efa35b10b3d3379c8cbd6629c80a287a4b119a5a741b69bacc83
+  arm64  ELF 64-bit ARM aarch64, 1,593,432 bytes, 0755,
+         md5 f8f21dd6bb76037267a37c15165d197b
+         sha256 bca64f8e6dd86cf2d9fc746ecbaad7fc95ac62411e8d535f8ea95c117fc991e0
+  armhf  ELF 32-bit ARM EABI5, 1,567,304 bytes, 0755,
+         md5 a158adca9b8b42fe752e48449bc350fa
+         sha256 d184763bd33a0228ca686f06f7778fef3afa431768c0a79c7fd9d9e202e4c710
+  i386   ELF 32-bit Intel 80386, 1,527,764 bytes, 0755,
+         md5 6f4f95836f9ac9a1b88544399deb667e
+         sha256 1a79f69e708404fce4cffcd75412f849153f40979c8add5cbcedd21a59954ccf
+
+Real runs:
+  amd64  native: rcc --version -> rcc 1.4.6 (build 2026-12-13)
+  arm64  qemu-aarch64-static --version -> rcc 1.4.6 (build 2026-12-13)
+  armhf  qemu-arm-static --version -> rcc 1.4.6 (build 2026-12-13)
+  i386   qemu-i386-static --version -> rcc 1.4.6 (build 2026-12-13)

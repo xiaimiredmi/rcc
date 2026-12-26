@@ -1,0 +1,9 @@
+rcc 1.4.6 (build 2026-12-13) regression - linux/armv7 musleabihf
+Runner: qemu-arm-static (shell wrapper /tmp/rcc-armv7.sh)
+Result: 45 passed, 0 failed, 7 skipped
+Skipped: t07_global, t08_types, t10_bits (ILP32 model), t46_asm_bitops,
+t50_int128, t54_asm_membit, t55_layout.
+t51 color diagnostic: PASS
+t52 scanf/sscanf/fscanf family: PASS
+t53 remove/rename file-operation flow: PASS
+(Per-case tally from closure_evidence_146.json; compiler not rerun this round.)

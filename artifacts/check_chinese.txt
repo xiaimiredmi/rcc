@@ -1,0 +1,25 @@
+# 0-Chinese strings check (1.4.6, final)
+# Scope: every executable and DLL carried inside the 8 shipped 1.4.6 packages.
+# Method: strings -a -n 4 | grep -P CJK ranges (U+3000-303F, U+3040-30FF,
+# U+3400-4DBF, U+4E00-9FFF, U+FF00-FFEF). Count must be 0.
+0  dist/win64/rcc.exe
+0  dist/win64/bcryptprimitives.dll
+0  dist/win32/rcc.exe
+0  dist/win32/bcryptprimitives.dll
+0  dist/linux/rcc-x86_64
+0  dist/linux/rcc-aarch64
+0  dist/linux/rcc-armv7
+0  dist/linux/rcc-i686
+0  dist/termux/rcc-x86_64
+0  dist/termux/rcc-aarch64
+0  dist/termux/rcc-armv7
+0  dist/termux/rcc-i686
+0  deb:amd64  /usr/lib/rcc/1.4.6/rcc
+0  deb:arm64  /usr/lib/rcc/1.4.6/rcc
+0  deb:armhf  /usr/lib/rcc/1.4.6/rcc
+0  deb:i386   /usr/lib/rcc/1.4.6/rcc
+
+Pre-package CJK gate (check_cjk_shipped.sh, include/ examples/ packaging/,
+31 shipped files): clean, 0 hits.
+
+TOTAL CJK HITS: 0

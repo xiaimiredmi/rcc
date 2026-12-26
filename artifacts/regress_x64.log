@@ -1,0 +1,10 @@
+rcc 1.4.6 (build 2026-12-13) regression - linux/x86-64 native
+Runner: native host ELF
+Result: 54 passed, 0 failed, 0 skipped
+t50 __int128: MATCH (byte-for-byte against gcc baseline)
+t51 color diagnostic: PASS
+t52 scanf/sscanf/fscanf family: PASS
+t53 remove/rename file-operation flow: PASS
+t54 inline-asm bit operations (bts/btr/btc, lock bts, byte +m): MATCH
+t55 struct layout (aligned/packed): MATCH
+(Per-case tally from closure_evidence_146.json; compiler not rerun this round.)

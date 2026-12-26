@@ -1,0 +1,28 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "rcc: 编译当前文件",
+      "type": "shell",
+      "command": "rcc",
+      "args": ["-o", "${fileDirname}/${fileBasenameNoExtension}.exe", "${file}"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$gcc"]
+    },
+    {
+      "label": "rcc: 编译并运行",
+      "type": "shell",
+      "command": "rcc",
+      "args": ["-o", "${fileDirname}/${fileBasenameNoExtension}.exe", "${file}"],
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "rcc: 生成汇编",
+      "type": "shell",
+      "command": "rcc",
+      "args": ["-S", "-o", "${fileDirname}/${fileBasenameNoExtension}.s", "${file}"],
+      "problemMatcher": []
+    }
+  ]
+}

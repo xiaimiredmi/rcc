@@ -1,0 +1,18 @@
+#ifndef _RCC_STDDEF_H
+#define _RCC_STDDEF_H
+
+typedef unsigned long size_t;
+typedef long ptrdiff_t;
+
+#if __STDC_VERSION__ >= 202311L
+typedef void *nullptr_t;
+#endif
+
+#if __STDC_VERSION__ >= 202000L
+#define unreachable() __builtin_unreachable()
+#endif
+
+#define NULL ((void *)0)
+#define offsetof(type, member) ((size_t)0)
+
+#endif

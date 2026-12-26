@@ -1,0 +1,46 @@
+rcc 1.4.8 packages (local dist/, no CDN / no external links)
+---------------------------------------------------------------
+Repository root: handoff-rcc-1.4.7/rcc
+dist/ absolute:  handoff-rcc-1.4.7/rcc/dist
+
+# Package : bytes : md5
+dist/rcc-win64.zip          550,377 B
+  md5    fc0be581d77f4d02b7c5911d5f5356ab
+dist/rcc-win32.zip          527,775 B
+  md5    17a89106fe2b499e175c1355e24519b4
+dist/rcc-linux.tar.gz       3,242,358 B
+  md5    bb572d1fa40e464553da6c5503d2d36c
+dist/rcc-termux.tar.gz      3,242,198 B
+  md5    3c7defc3a16d116d48bc2fd32f4357a0
+dist/deb/rcc_1.4.8-1_amd64.deb 983,376 B
+  md5    5ad89528a025137e3b471c0069d10c9f
+dist/deb/rcc_1.4.8-1_arm64.deb 601,982 B
+  md5    56ab22798ac170162260dd34ab89a0e1
+dist/deb/rcc_1.4.8-1_armhf.deb 608,118 B
+  md5    c236adb3d552ebd96ed3b3f07b8a9710
+dist/deb/rcc_1.4.8-1_i386.deb  639,916 B
+  md5    a6f4d4903e5941262c3f799cf535fc91
+
+## Inner binaries (bytes)
+
+win64 rcc.exe (target/x86_64-pc-windows-msvc/release/rcc.exe)
+win32 rcc.exe (target/i686-pc-windows-msvc/release/rcc.exe)
+x86_64 linux  (statically linked)
+i386   musl   (statically linked)
+aarch64 musl  (statically linked)
+armv7  musl   (statically linked)
+
+## In-bin version-string check (1.4.8)
+
+- win64/win32 rcc.exe --version -> "rcc 1.4.8 (build 2026-12-25)".
+- host/qemu --version -> "rcc 1.4.8 (build 2026-12-25)".
+- deb inner binary: control Version 1.4.8-1; postinst KEEP=/usr/lib/rcc/1.4.8.
+- Every package VERSION file reads 1.4.8.
+
+## Golden / CJK purity
+
+- win64 rcc.exe: golden a.c -> mona_lisa.png 49,348 B md5
+  3c82f8660d32ea15986552e7e81427aa -> MATCH.
+- Pre-package gate check_cjk_shipped.sh: clean (35 shipped files).
+- strings -a -n 4 CJK scan over the shipped binaries: 0 hits.
+- src/ tree: 0 CJK ideographs, 0 full-width/CJK punctuation.

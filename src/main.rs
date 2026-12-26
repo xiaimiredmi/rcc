@@ -1,0 +1,1133 @@
+#![allow(dead_code)]
+// Driver: command-line parsing + preprocess/compile/assemble/link pipeline
+// Deliberately compatible with the common GCC/Clang argument forms, so it can be used directly as CC.
+
+mod a32;
+mod a64;
+mod asmstyle;
+mod assembler;
+mod codegen_386;
+mod codegen_a64;
+mod codegen_arm;
+mod opt;
+mod ast;
+mod codegen;
+mod diag;
+mod lexer;
+mod link;
+mod macho;
+mod parser;
+mod preprocess;
+use std::io::IsTerminal;
+mod runtime;
+mod x86;
+mod types;
+
+use codegen::{Abi, Codegen};
+use codegen_386::Codegen386;
+use codegen_a64::CodegenA64;
+use codegen_arm::CodegenArm;
+use parser::Parser;
+use preprocess::Preprocessor;
+use std::path::{Path, PathBuf};
+use types::set_ptr_size;
+use std::process::Command;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Emit {
+    Link,
+    Object,
+    Asm,
+    Preprocess,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DepsMode {
+    None,
+    M,
+    MM,
+    MD,
+    MMD,
+}
+
+struct Opts {
+    inputs: Vec<String>,
+    output: Option<String>,
+    emit: Emit,
+    include_dirs: Vec<PathBuf>,
+    defines: Vec<String>,
+    undefs: Vec<String>,
+    includes: Vec<String>,
+    link_args: Vec<String>,
+    nostdlib: bool,
+    verbose: bool,
+    freestanding: bool,
+    abi: Abi,
+    deps: DepsMode,
+    wall: bool,
+    werror: bool,
+    wenable: Vec<String>,
+    wdisable: Vec<String>,
+    /// C standard level: 199901 (C99), 201112 (C11), 201710 (C17), 202311 (C23)
+    std_ver: u32,
+    /// true = use our own assembler + linker (default); false = delegate to as/clang/ld
+    internal: bool,
+    /// Optimization level: 0 off, 1 peephole, 2 peephole + multiple rounds
+    opt: u8,
+    /// `-g`: emit DWARF .debug_line (x86-64 ELF only)
+    debug: bool,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            inputs: Vec::new(),
+            output: None,
+            emit: Emit::Link,
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
+            undefs: Vec::new(),
+            includes: Vec::new(),
+            link_args: Vec::new(),
+            nostdlib: false,
+            verbose: false,
+            freestanding: false,
+            abi: default_abi(),
+            deps: DepsMode::None,
+            wall: false,
+            werror: false,
+            wenable: Vec::new(),
+            wdisable: Vec::new(),
+            std_ver: 201710,
+            internal: true,
+            opt: 1,
+            debug: false,
+        }
+    }
+}
+
+/// Map a --std= value to the ISO C version macro (0 = unknown).
+fn std_version(s: &str) -> Option<u32> {
+    let s = s.to_ascii_lowercase();
+    let s = s.strip_prefix("gnu").unwrap_or(&s);
+    Some(match s {
+        "c99" | "c9x" => 199901,
+        "c11" | "c1x" => 201112,
+        "c17" | "c18" => 201710,
+        "c2x" | "c23" => 202311,
+        _ => return None,
+    })
+}
+
+fn warn_active(o: &Opts, name: &str) -> bool {
+    let on = o.wall || o.wenable.iter().any(|w| w == name);
+    on && !o.wdisable.iter().any(|w| w == name)
+}
+
+/// Seed the predefined macros every translation unit sees. Values follow what
+/// gcc reports for the matching target and `--std` level; macros we cannot
+/// truthfully claim (e.g. `__STDC_IEC_559__`) are intentionally NOT defined.
+fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) {
+    pp.define("__STDC__", "1");
+    pp.define("__STDC_VERSION__", &std_ver.to_string());
+    pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
+    pp.define("__rcc__", "1");
+    pp.define("__rcc_version__", "10407");
+    pp.define("__CHAR_BIT__", "8");
+    pp.define("__BYTE_ORDER__", "1234");
+    pp.define("__ORDER_LITTLE_ENDIAN__", "1234");
+    pp.define("__ORDER_BIG_ENDIAN__", "4321");
+    pp.define("__ORDER_PDP_ENDIAN__", "3412");
+
+    let ptr_size: u32 = match abi {
+        Abi::SysV | Abi::A64 | Abi::Win64 | Abi::Darwin | Abi::DarwinA64 => 8,
+        Abi::I386 | Abi::Arm7 | Abi::Win32 => 4,
+    };
+    pp.define("__SIZEOF_POINTER__", &ptr_size.to_string());
+
+    match abi {
+        Abi::SysV => {
+            pp.define("__linux__", "1");
+            pp.define("__unix__", "1");
+            pp.define("__ELF__", "1");
+            pp.define("__x86_64__", "1");
+            pp.define("__LP64__", "1");
+        }
+        Abi::I386 => {
+            pp.define("__linux__", "1");
+            pp.define("__unix__", "1");
+            pp.define("__ELF__", "1");
+            pp.define("__i386__", "1");
+        }
+        Abi::A64 => {
+            pp.define("__linux__", "1");
+            pp.define("__unix__", "1");
+            pp.define("__ELF__", "1");
+            pp.define("__aarch64__", "1");
+            pp.define("__LP64__", "1");
+        }
+        Abi::Arm7 => {
+            pp.define("__linux__", "1");
+            pp.define("__unix__", "1");
+            pp.define("__ELF__", "1");
+            pp.define("__arm__", "1");
+        }
+        Abi::Win64 => {
+            pp.define("_WIN32", "1");
+            pp.define("_WIN64", "1");
+        }
+        Abi::Win32 => {
+            pp.define("_WIN32", "1");
+        }
+        Abi::Darwin | Abi::DarwinA64 => {
+            pp.define("__APPLE__", "1");
+            pp.define("__MACH__", "1");
+        }
+    }
+}
+
+const VERSION: &str = "1.4.8";
+const BUILD_ID: &str = "2026-12-25";
+
+fn abi_name(abi: Abi) -> &'static str {
+    match abi {
+        Abi::Win64 => "windows/x86-64 (Win64 ABI)",
+        Abi::A64 => "linux/aarch64 (AAPCS64)",
+        Abi::I386 => "linux/i386 (cdecl)",
+        Abi::Arm7 => "linux/armv7 (AAPCS hardfloat)",
+        Abi::Darwin => "unsupported target",
+        Abi::DarwinA64 => "unsupported target",
+        Abi::SysV => "linux/x86-64 (SysV ABI)",
+        Abi::Win32 => "windows/i386 (PE32, cdecl)",
+    }
+}
+
+fn version_line() -> String {
+    format!(
+        "rcc {} (build {})\nC compiler, default target: {}",
+        VERSION,
+        BUILD_ID,
+        abi_name(default_abi())
+    )
+}
+
+fn install_root() -> String {
+    match std::env::current_exe() {
+        Ok(p) => match p.parent() {
+            Some(d) => d.to_string_lossy().to_string(),
+            None => p.to_string_lossy().to_string(),
+        },
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+fn usage() {
+    println!(
+        "{}\n\n         usage: rcc [options] file...\n\n         common options:\n  \
+         -o <file>          write output to <file>\n  \
+         -c                 compile to an object file (.o)\n  \
+         -S                 emit assembly (.s)\n  \
+         -E                 preprocess only, to stdout\n  \
+         -I <dir>           add an include search directory\n  \
+         -D <name>[=value]  define a macro\n  \
+         -U <name>          undefine a macro\n  \
+         -O0 / -O1 / -O2    optimisation level (default -O1)\n  \
+         -g                 keep symbols and source file names\n  \
+         --target=<t>       target: linux, windows, aarch64,\n                     i386, armv7, win32\n  \
+         --std=<c89..c23>   language standard\n  \
+         -nostdlib          do not link the C runtime\n  \
+         -ffreestanding     freestanding environment\n  \
+         -Wl,<arg>          pass <arg> to the linker\n  \
+         -T <script>        linker script (bare metal)\n  \
+         -l<lib> / -L<dir>  libraries and library paths\n  \
+         -v                 show the commands being run\n  \
+         --where            print the installed root directory\n  \
+         --version          print version and build id\n\n         -S output is rewritten per target: Linux ELF, Windows COFF.",
+        version_line()
+    );
+}
+
+fn sys_include_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("RCC_INCLUDE") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Mind the order: for /usr/bin/rcc, ../include is /usr/include, which holds glibc's headers,
+            // and must never be used, so ../include is placed after the system directories.
+            for cand in [
+                dir.join("include"),
+                dir.join("../lib/rcc/include"),
+            ] {
+                if cand.is_dir() {
+                    if let Ok(c) = cand.canonicalize() {
+                        return c;
+                    }
+                    return cand;
+                }
+            }
+        }
+    }
+    // System install locations: deb / rpm install to /usr/share/rcc/include, manual make install to /usr/local/lib/rcc
+    for sys_dir in [
+        "/usr/share/rcc/include",
+        "/usr/local/share/rcc/include",
+        "/usr/lib/rcc/include",
+        "/usr/local/lib/rcc/include",
+    ] {
+        let p = PathBuf::from(sys_dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("../include");
+            if cand.is_dir() {
+                if let Ok(c) = cand.canonicalize() {
+                    return c;
+                }
+                return cand;
+            }
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include");
+    if manifest.is_dir() {
+        return manifest;
+    }
+    PathBuf::from("/usr/share/rcc/include")
+}
+
+fn base_name(p: &str) -> String {
+    let path = Path::new(p);
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "out".to_string())
+}
+
+fn replace_ext(p: &str, ext: &str) -> String {
+    Path::new(p)
+        .with_extension(ext)
+        .to_string_lossy()
+        .to_string()
+}
+
+fn dep_rule(target: &str, input: &str, included: &[String], mm: bool, sys_dir: &Path) -> String {
+    let mut parts: Vec<String> = vec![input.to_string()];
+    for inc in included {
+        if mm && Path::new(inc).starts_with(sys_dir) {
+            continue;
+        }
+        if !parts.contains(inc) {
+            parts.push(inc.clone());
+        }
+    }
+    let mut s = format!("{}:", target);
+    for p in parts {
+        s.push(' ');
+        s.push_str(&p);
+    }
+    s.push('\n');
+    s
+}
+
+/// Host default ABI: Windows -> Win64 (the only PE writer), aarch64 -> A64,
+/// a 32-bit host -> I386 so the output actually runs there, everything else
+/// SysV. The i386 backend used to lack floating point, which is why the
+/// default was pinned to x86-64; it now passes the whole suite, so a 32-bit
+/// host produces 32-bit code by default.
+fn default_abi() -> Abi {
+    if cfg!(windows) {
+        if cfg!(target_pointer_width = "32") {
+            Abi::Win32
+        } else {
+            Abi::Win64
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        Abi::A64
+    } else if cfg!(target_arch = "arm") {
+        Abi::Arm7
+    } else if cfg!(target_pointer_width = "32") {
+        Abi::I386
+    } else {
+        Abi::SysV
+    }
+}
+
+/// Target name -> ABI: aarch64 / arm64 map to A64, windows to Win64, win32 to PE32
+fn pick_abi(t: &str) -> Abi {
+    let t = t.to_ascii_lowercase();
+    let is64arm = t.contains("aarch64") || t.contains("arm64");
+    let darwin = t.contains("darwin") || t.contains("macos") || t.contains("osx")
+        || t.contains("apple") || t.contains("macho");
+    // 32-bit Windows must be decided before the generic i386 check: both pass arguments on the stack the same way, but the image format differs
+    if t.contains("win32") || t.contains("i686-w64") || t.contains("i386-windows") {
+        return Abi::Win32;
+    }
+    let i386 = t.contains("i386") || t.contains("i686") || t.contains("x86-32")
+        || t.contains("x86_32");
+    let is32arm = t.contains("armv7") || t.contains("armv6") || t.contains("arm-eabi")
+        || t.contains("gnueabihf") || (t.contains("arm") && t.contains("linux"));
+    if is64arm {
+        if darwin { Abi::DarwinA64 } else { Abi::A64 }
+    } else if is32arm {
+        Abi::Arm7
+    } else if i386 {
+        Abi::I386
+    } else if t.contains("windows") || t.contains("msvc") {
+        Abi::Win64
+    } else if darwin {
+        Abi::Darwin
+    } else {
+        Abi::SysV
+    }
+}
+
+fn host_cc_for(abi: Abi) -> &'static str {
+    if let Ok(_v) = std::env::var("RCC_CC") {
+        return "";
+    }
+    if cfg!(windows) {
+        "clang"
+    } else if abi == Abi::Win64 {
+        "clang"
+    } else {
+        "cc"
+    }
+}
+
+/// Assembly: SysV uses GNU as, Win64 uses clang cross-assembly
+fn assemble(sfile: &str, obj: &str, abi: Abi, verbose: bool) -> Result<(), String> {
+    if let Ok(prog) = std::env::var("RCC_AS") {
+        let mut cmd = Command::new(prog);
+        cmd.arg("-o").arg(obj).arg(sfile);
+        return run_cmd(cmd, verbose);
+    }
+    if abi == Abi::SysV && !cfg!(windows) {
+        let mut cmd = Command::new("as");
+        cmd.arg("--64").arg("-o").arg(obj).arg(sfile);
+        return run_cmd(cmd, verbose);
+    }
+    let mut cmd = Command::new("clang");
+    if !cfg!(windows) {
+        cmd.arg("--target=x86_64-pc-windows-gnu");
+    }
+    cmd.arg("-c").arg(sfile).arg("-o").arg(obj);
+    run_cmd(cmd, verbose)
+}
+
+fn run_cmd(mut cmd: Command, verbose: bool) -> Result<(), String> {
+    if verbose {
+        eprintln!("+ {:?}", cmd);
+    }
+    let out = cmd.output().map_err(|e| format!("failed to spawn: {}", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "command failed ({}): {}",
+            out.status,
+            err.trim_end()
+        ));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        eprint!("{}", err);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn setup_console() {
+    // Make the console use UTF-8, otherwise the Chinese usage text is garbled under the GBK code page
+    extern "system" {
+        fn SetConsoleOutputCP(cp: u32) -> i32;
+        fn SetConsoleCP(cp: u32) -> i32;
+    }
+    unsafe {
+        SetConsoleOutputCP(65001);
+        SetConsoleCP(65001);
+    }
+}
+
+#[cfg(not(windows))]
+fn setup_console() {}
+
+/// When launched by double-click (no arguments), don't let the window flash and disappear
+fn pause_if_double_clicked() {
+    if cfg!(windows) && std::env::args().count() <= 1 {
+        println!("\nPress Enter to close this window ...");
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+    }
+}
+
+fn main() {
+    setup_console();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        usage();
+        pause_if_double_clicked();
+        return;
+    }
+    // --explain CODE prints the long description of a diagnostic
+    if let Some(pos) = args.iter().position(|a| a == "--explain") {
+        let code = args.get(pos + 1).cloned().unwrap_or_default();
+        match diag::explain(&code) {
+            Some(text) => {
+                println!("{}: {}", code, text);
+                println!();
+                println!("codes: E0000 generic, E01xx names and scopes, E02xx syntax,");
+                println!("       E03xx types, E04xx target support, E05xx preprocessor");
+            }
+            None => {
+                eprintln!("rcc: error: unknown diagnostic code '{}'", code);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+    let json = args.iter().any(|a| a == "--fix-json");
+    let fix_mode = json || args.iter().any(|a| a == "--fix");
+    let rest: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--fix" && *a != "--fix-json")
+        .cloned()
+        .collect();
+    if fix_mode {
+        if let Err(e) = run_fix(&rest, json) {
+            eprintln!("rcc: error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(e) = run(&args) {
+        report_error(&args, &e, false);
+        std::process::exit(1);
+    }
+}
+
+fn first_source(args: &[String]) -> Option<String> {
+    for a in args {
+        if a.starts_with('-') {
+            continue;
+        }
+        if a.ends_with(".c") || a.ends_with(".i") || a.ends_with(".h") {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+fn report_error(args: &[String], raw: &str, json: bool) {
+    let file = first_source(args).unwrap_or_else(|| "<input>".to_string());
+    let src = std::fs::read_to_string(&file).unwrap_or_default();
+    let d = diag::build(raw, &src);
+    if json {
+        println!("{}", d.render_json(&file));
+    } else if d.code == "E0000" {
+        eprintln!("rcc: error: {}", raw);
+    } else {
+        eprint!("{}", d.render(&file, &src, resolve_color(args)));
+    }
+}
+
+/// Resolve the diagnostic color policy: `--color=auto|never|always` on the
+/// command line wins; NO_COLOR disables; otherwise auto falls back to whether
+/// stderr is a terminal. Piped or redirected output stays plain by default.
+fn resolve_color(args: &[String]) -> bool {
+    let mut forced: Option<bool> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(v) = a.strip_prefix("--color=") {
+            forced = match v {
+                "never" => Some(false),
+                "always" => Some(true),
+                _ => forced,
+            };
+        } else if a == "--color" {
+            let next = args.get(i + 1).map(|s| s.as_str());
+            forced = match next {
+                Some("never") => Some(false),
+                Some("always") => Some(true),
+                Some("auto") => None,
+                _ => forced,
+            };
+            if next.is_some() {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if let Some(f) = forced {
+        return f;
+    }
+    if std::env::var("NO_COLOR").is_ok() {
+        return false;
+    }
+    std::io::stderr().is_terminal()
+}
+
+/// Compile, repair what can be repaired safely, and repeat until the source
+/// builds or no further fix is available.
+fn run_fix(args: &[String], json: bool) -> Result<(), String> {
+    let file = match first_source(args) {
+        Some(f) => f,
+        None => return Err("--fix needs a source file".to_string()),
+    };
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let mut src = std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {}", file, e))?;
+        match run(args) {
+            Ok(()) => {
+                if !json {
+                    eprintln!("rcc: no further fixes needed after {} round(s)", rounds - 1);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let d = diag::build(&e, &src);
+                if json {
+                    println!("{}", d.render_json(&file));
+                }
+                if rounds > 8 {
+                    eprint!("{}", d.render(&file, &src, resolve_color(args)));
+                    return Err("too many fix rounds, giving up".to_string());
+                }
+                match diag::apply_fix(&d, &src) {
+                    Some((fixed, what)) => {
+                        if !json {
+                            eprintln!("rcc: fix: {}", what);
+                        }
+                        std::fs::write(&file, fixed)
+                            .map_err(|e| format!("cannot write {}: {}", file, e))?;
+                        src.clear();
+                    }
+                    None => {
+                        if !json {
+                            eprint!("{}", d.render(&file, &src, resolve_color(args)));
+                        }
+                        return Err("no automatic fix is available for this error".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        usage();
+        return Ok(());
+    }
+
+    let mut o = Opts::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].clone();
+        if a == "-o" {
+            i += 1;
+            o.output = Some(
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| "-o requires an argument".to_string())?,
+            );
+        } else if a.starts_with("-o") && a.len() > 2 {
+            o.output = Some(a[2..].to_string());
+        } else if a == "-I" {
+            i += 1;
+            o.include_dirs.push(PathBuf::from(
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| "-I requires an argument".to_string())?,
+            ));
+        } else if a.starts_with("-I") {
+            o.include_dirs.push(PathBuf::from(&a[2..]));
+        } else if a == "-D" {
+            i += 1;
+            o.defines.push(
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| "-D requires an argument".to_string())?,
+            );
+        } else if a.starts_with("-D") {
+            o.defines.push(a[2..].to_string());
+        } else if a == "-U" {
+            i += 1;
+            o.undefs.push(
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| "-U requires an argument".to_string())?,
+            );
+        } else if a.starts_with("-U") {
+            o.undefs.push(a[2..].to_string());
+        } else if a == "-include" {
+            i += 1;
+            o.includes.push(
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| "-include requires an argument".to_string())?,
+            );
+        } else if a.starts_with("-include") {
+            o.includes.push(a[8..].to_string());
+        } else if a == "-c" {
+            o.emit = Emit::Object;
+        } else if a == "-S" {
+            o.emit = Emit::Asm;
+        } else if a == "-E" {
+            o.emit = Emit::Preprocess;
+        } else if a == "-M" {
+            o.deps = DepsMode::M;
+        } else if a == "-MM" {
+            o.deps = DepsMode::MM;
+        } else if a == "-MD" {
+            o.deps = DepsMode::MD;
+        } else if a == "-MMD" {
+            o.deps = DepsMode::MMD;
+        } else if a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs" {
+            o.nostdlib = true;
+        } else if a == "-ffreestanding" {
+            o.freestanding = true;
+        } else if a.starts_with("--std=") || a.starts_with("-std=") {
+            let v = a.splitn(2, '=').nth(1).unwrap_or("");
+            o.std_ver = std_version(v).ok_or_else(|| {
+                format!("unsupported C standard '-std={}' (supported: c99, c11, c17, c23)", v)
+            })?;
+        } else if a == "--std" || a == "-std" {
+            i += 1;
+            let v = args.get(i).cloned().unwrap_or_default();
+            o.std_ver = std_version(&v).ok_or_else(|| {
+                format!("unsupported C standard '-std {}' (supported: c99, c11, c17, c23)", v)
+            })?;
+        } else if a.starts_with("--target=") || a.starts_with("-target=") {
+            let t = a.splitn(2, '=').nth(1).unwrap_or("");
+            o.abi = pick_abi(t);
+        } else if a == "--target" || a == "-target" {
+            i += 1;
+            let t = args.get(i).cloned().unwrap_or_default();
+            o.abi = pick_abi(&t);
+        } else if a == "-O" {
+            o.opt = 1;
+        } else if a.starts_with("-O") {
+            o.opt = match &a[2..] {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                "3" | "s" | "z" | "fast" => 2,
+                _ => 1,
+            };
+        } else if a == "-g" || a == "-g0" || a == "-g1" || a == "-g2" || a == "-g3" || a == "-ggdb" {
+            o.debug = true;
+        } else if a == "-v" || a == "--verbose" {
+            o.verbose = true;
+        } else if a == "--use-cc" || a == "--external" || a == "-fexternal" {
+            o.internal = false;
+        } else if a == "--internal" {
+            o.internal = true;
+        } else if a == "--version" || a == "-version" {
+            println!("{}", version_line());
+            return Ok(());
+        } else if a == "--where" {
+            println!("{}", install_root());
+            return Ok(());
+        } else if a == "-dumpversion" {
+            println!("{}", VERSION);
+            return Ok(());
+        } else if a == "-dumpmachine" {
+            println!("x86_64-pc-linux-gnu");
+            return Ok(());
+        } else if a == "-h" || a == "--help" {
+            usage();
+            return Ok(());
+        } else if a == "-T" {
+            i += 1;
+            let s = args
+                .get(i)
+                .cloned()
+                .ok_or_else(|| "-T requires an argument".to_string())?;
+            o.link_args.push("-T".to_string());
+            o.link_args.push(s);
+        } else if a.starts_with("-l")
+            || a.starts_with("-L")
+            || a.starts_with("-Wl,")
+            || a == "-static"
+            || a == "-shared"
+            || a.starts_with("-T")
+            || a.starts_with("-m")
+            || a.starts_with("-z ")
+        {
+            o.link_args.push(a.clone());
+        } else if a == "-Wall" {
+            o.wall = true;
+        } else if a == "-Werror" {
+            o.werror = true;
+        } else if a.starts_with("-Wno-") {
+            o.wdisable.push(a[5..].to_string());
+        } else if a.starts_with("-W") {
+            let n = &a[2..];
+            if n == "all" {
+                o.wall = true;
+            } else {
+                o.wenable.push(n.to_string());
+            }
+        } else if a.starts_with('-') {
+            // Ignore the remaining compiler options (-O2 -g -Wall -std=c11 -f... -W...)
+        } else {
+            o.inputs.push(a.clone());
+        }
+        i += 1;
+    }
+
+    if o.inputs.is_empty() {
+        return Err("no input files".to_string());
+    }
+
+    let mut include_dirs = o.include_dirs.clone();
+    let sys_inc = sys_include_dir();
+    include_dirs.push(sys_inc.clone());
+    if std::env::var("RCC_AS").is_ok() || std::env::var("RCC_CC").is_ok() {
+        o.internal = false;
+    }
+    if o.verbose {
+        eprintln!(
+            "rcc: include path: {:?} (linker: {})",
+            include_dirs,
+            if o.internal { "builtin" } else { "external" }
+        );
+    }
+    let mut int_objs: Vec<assembler::Object> = Vec::new();
+
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut objects: Vec<String> = Vec::new();
+    let mut c_count = 0usize;
+    let mut tmp_seq = 0usize;
+    let mut last_asm: Option<String> = None;
+    let mut deps_rules: Vec<(String, String)> = Vec::new();
+
+    for input in &o.inputs {
+        if input.ends_with(".c") {
+            c_count += 1;
+
+            let mut pp = Preprocessor::new(include_dirs.clone());
+            predefine(&mut pp, o.abi, o.std_ver, o.freestanding);
+            for d in &o.defines {
+                let (name, val) = match d.split_once('=') {
+                    Some((n, v)) => (n.to_string(), v.to_string()),
+                    None => (d.clone(), "1".to_string()),
+                };
+                pp.define(&name, &val);
+            }
+            for u in &o.undefs {
+                pp.undef(u);
+            }
+
+            let mut tokens: Vec<lexer::Token> = Vec::new();
+            for inc in &o.includes {
+                let mut t = pp.preprocess(Path::new(inc))?;
+                t.retain(|x| x.kind != lexer::TokKind::Eof);
+                tokens.append(&mut t);
+            }
+            let mut main_tok = pp.preprocess(Path::new(input))?;
+            tokens.append(&mut main_tok);
+            for w in &pp.warnings {
+                if o.werror {
+                    return Err(format!("warning treated as error: {}", w));
+                }
+                eprintln!("warning: {}", w);
+            }
+            let tokens = tokens;
+
+            if o.deps != DepsMode::None {
+                let target = o
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| replace_ext(input, "o"));
+                let mm = matches!(o.deps, DepsMode::MM | DepsMode::MMD);
+                let rule = dep_rule(&target, input, &pp.included, mm, &sys_inc);
+                if matches!(o.deps, DepsMode::M | DepsMode::MM) {
+                    deps_rules.push((input.clone(), rule));
+                    continue;
+                }
+                if matches!(o.deps, DepsMode::MD | DepsMode::MMD) {
+                    deps_rules.push((input.clone(), rule));
+                }
+            }
+
+            if o.emit == Emit::Preprocess {
+                let mut text = String::new();
+                for t in &tokens {
+                    if t.kind == lexer::TokKind::Eof {
+                        break;
+                    }
+                    if t.kind == lexer::TokKind::Str {
+                        text.push('"');
+                        text.push_str(&String::from_utf8_lossy(&t.bytes));
+                        text.push_str("\"\n");
+                    } else if t.kind == lexer::TokKind::Num {
+                        text.push_str(&t.val.to_string());
+                        text.push(' ');
+                    } else {
+                        text.push_str(&t.text);
+                        if !t.at_bol {
+                            text.push(' ');
+                        } else {
+                            text.push('\n');
+                        }
+                    }
+                }
+                match &o.output {
+                    Some(p) if c_count > 1 => {
+                        return Err("-E with -o is only valid for a single input".to_string())
+                    }
+                    Some(p) => std::fs::write(p, text).map_err(|e| e.to_string())?,
+                    None => print!("{}", text),
+                }
+                continue;
+            }
+
+            let is_x86_32 = matches!(o.abi, Abi::I386 | Abi::Win32);
+            if is_x86_32 || o.abi == Abi::Arm7 {
+                set_ptr_size(4);
+            } else {
+                set_ptr_size(8);
+            }
+            let program = Parser::new(tokens, o.abi, o.std_ver >= 202311)
+                .warn_flags(
+                    warn_active(&o, "unused-variable"),
+                    warn_active(&o, "return-type"),
+                    warn_active(&o, "format"),
+                    warn_active(&o, "implicit-truncation"),
+                )
+                .parse_program()?;
+            for w in &program.warnings {
+                if o.werror {
+                    return Err(format!("warning treated as error: {}", w));
+                }
+                eprintln!("warning: {}", w);
+            }
+
+            if is_x86_32 {
+                if o.emit == Emit::Asm {
+                    return Err("32-bit x86 target has no text assembly output yet, use -o to emit an executable directly".into());
+                }
+                let obj = Codegen386::new()
+                    .gen_program(&program)
+                    .map_err(|e| format!("{}: {}", input, e))?;
+                int_objs.push(obj);
+                continue;
+            }
+
+            if o.abi == Abi::Arm7 {
+                if o.emit == Emit::Asm {
+                    return Err("armv7 target has no text assembly output yet, use -o to emit an executable directly".into());
+                }
+                let obj = CodegenArm::new()
+                    .gen_program(&program)
+                    .map_err(|e| format!("{}: {}", input, e))?;
+                int_objs.push(obj);
+                continue;
+            }
+
+            if o.abi == Abi::A64 || o.abi == Abi::DarwinA64 {
+                if o.emit == Emit::Asm {
+                    return Err("AArch64 target has no text assembly output yet, use -o to emit an executable directly".into());
+                }
+                let obj = CodegenA64::new()
+                    .gen_program(&program)
+                    .map_err(|e| format!("{}: {}", input, e))?;
+                int_objs.push(obj);
+                continue;
+            }
+
+            let mut cg = Codegen::new(o.abi);
+            cg.set_nostdlib(o.nostdlib);
+            if o.debug {
+                cg.set_debug(input);
+            }
+            let mut asm = cg.gen_program(&program)?;
+            if o.opt > 0 {
+                let (opt_asm, removed) = opt::peephole(&asm, o.opt);
+                if o.verbose {
+                    eprintln!(
+                        "rcc: {} -O{} peephole: {} instructions -> {}",
+                        input,
+                        o.opt,
+                        removed,
+                        opt_asm.lines().count()
+                    );
+                }
+                asm = opt_asm;
+            }
+
+            if o.emit == Emit::Asm {
+                let dest = o.output.clone().unwrap_or_else(|| replace_ext(input, "s"));
+                let text = asmstyle::convert(&asm, o.abi, &program);
+                std::fs::write(&dest, &text).map_err(|e| e.to_string())?;
+                last_asm = Some(dest);
+                continue;
+            }
+
+            if o.internal && o.emit == Emit::Link {
+                let obj =
+                    assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
+                int_objs.push(obj);
+                continue;
+            }
+
+            // Built-in assembler + built-in ELF object writer: -c also needs no external as
+            if o.internal && o.emit == Emit::Object && o.abi == Abi::SysV {
+                let obj =
+                    assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
+                let dest = o
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| replace_ext(input, "o"));
+                link::write_rel_elf(&obj, &dest)?;
+                if o.verbose {
+                    eprintln!("rcc: wrote {} (builtin ET_REL)", dest);
+                }
+                continue;
+            }
+
+            tmp_seq += 1;
+            let sfile = tmp.join(format!("rcc-{}-{}.s", pid, tmp_seq));
+            std::fs::write(&sfile, &asm).map_err(|e| e.to_string())?;
+
+            let obj = if o.emit == Emit::Object {
+                o.output
+                    .clone()
+                    .unwrap_or_else(|| replace_ext(input, "o"))
+            } else {
+                tmp.join(format!("rcc-{}-{}.o", pid, tmp_seq))
+                    .to_string_lossy()
+                    .to_string()
+            };
+
+            let sfile_s = sfile.to_string_lossy().to_string();
+            assemble(&sfile_s, &obj, o.abi, o.verbose)?;
+            let _ = std::fs::remove_file(&sfile);
+
+            if o.emit != Emit::Object {
+                objects.push(obj);
+            }
+        } else if input.ends_with(".o") || input.ends_with(".a") {
+            objects.push(input.clone());
+        } else if input.ends_with(".s") || input.ends_with(".S") {
+            if o.internal && o.emit == Emit::Link {
+                let src = std::fs::read_to_string(input).map_err(|e| e.to_string())?;
+                let obj = assembler::assemble(&src).map_err(|e| format!("{}: {}", input, e))?;
+                int_objs.push(obj);
+                continue;
+            }
+            tmp_seq += 1;
+            let obj = tmp
+                .join(format!("rcc-{}-{}.o", pid, tmp_seq))
+                .to_string_lossy()
+                .to_string();
+            assemble(input, &obj, o.abi, o.verbose)?;
+            objects.push(obj);
+        } else {
+            return Err(format!("unsupported input file: {}", input));
+        }
+    }
+
+    if o.emit != Emit::Link {
+        if let Some(a) = last_asm {
+            if o.verbose {
+                eprintln!("rcc: wrote {}", a);
+            }
+        }
+        return Ok(());
+    }
+
+    if !o.internal && objects.is_empty() {
+        return Err("nothing to link".to_string());
+    }
+
+    if o.deps == DepsMode::M || o.deps == DepsMode::MM {
+        for (_, rule) in &deps_rules {
+            print!("{}", rule);
+        }
+        return Ok(());
+    }
+    if o.deps == DepsMode::MD || o.deps == DepsMode::MMD {
+        for (input, rule) in &deps_rules {
+            let dfile = replace_ext(input, "d");
+            std::fs::write(&dfile, rule).map_err(|e| format!("cannot write '{}': {}", dfile, e))?;
+        }
+    }
+
+    let default_out = if matches!(o.abi, Abi::Win64 | Abi::Win32) { "a.exe" } else { "a.out" };
+    let out = o.output.clone().unwrap_or_else(|| default_out.to_string());
+
+    if o.internal {
+        if int_objs.is_empty() {
+            return Err("nothing to link (internal linker)".to_string());
+        }
+        let mut all = if o.nostdlib {
+            Vec::new()
+        } else {
+            runtime::objects(o.abi, &include_dirs, o.verbose)?
+        };
+        all.append(&mut int_objs);
+        let m = link::merge(&all)?;
+        match o.abi {
+            Abi::SysV => link::write_elf(&m, "_start", &out)?,
+            Abi::Win64 => link::write_pe(&m, "mainCRTStartup", &out)?,
+            Abi::A64 => link::write_elf_machine(&m, "_start", &out, 0xB7)?,
+            Abi::Darwin => crate::macho::write_macho(&m, "_start", &out, false)?,
+            Abi::DarwinA64 => crate::macho::write_macho(&m, "_start", &out, true)?,
+            Abi::I386 => link::write_elf32(&m, "_start", &out)?,
+            Abi::Arm7 => link::write_elf_arm32(&m, "_start", &out)?,
+            Abi::Win32 => link::write_pe32(&m, "mainCRTStartup", &out)?,
+        }
+        if o.verbose {
+            eprintln!("rcc: linked (builtin) -> {}", out);
+        }
+        return Ok(());
+    }
+
+    let linker = std::env::var("RCC_CC").unwrap_or_else(|_| host_cc_for(o.abi).to_string());
+    let mut cmd = if o.nostdlib && o.abi == Abi::SysV {
+        let mut c = Command::new("ld");
+        c.arg("-o").arg(&out);
+        c
+    } else {
+        let mut c = Command::new(&linker);
+        if o.abi == Abi::Win64 && !cfg!(windows) {
+            c.arg("--target=x86_64-pc-windows-gnu");
+        }
+        c.arg("-o").arg(&out);
+        c
+    };
+    for ob in &objects {
+        cmd.arg(ob);
+    }
+    for a in &o.link_args {
+        cmd.arg(a);
+    }
+    if o.nostdlib && o.abi == Abi::SysV {
+        // Bare metal: default entry _start, unless the user specifies one
+        if !o.link_args.iter().any(|a| a.as_str() == "-e" || a.starts_with("-e")) {
+            cmd.arg("-e").arg("_start");
+        }
+    }
+    run_cmd(cmd, o.verbose)?;
+
+    for ob in &objects {
+        if ob.contains(&format!("rcc-{}-", pid)) {
+            let _ = std::fs::remove_file(ob);
+        }
+    }
+
+    if o.verbose {
+        eprintln!("rcc: linked -> {}", out);
+    }
+    Ok(())
+}

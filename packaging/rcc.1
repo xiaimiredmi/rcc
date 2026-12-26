@@ -1,0 +1,96 @@
+.TH RCC 1 "2026-12" "rcc 1.4.8" "User Commands"
+.SH NAME
+rcc \- self-contained C compiler with a built-in assembler and linker
+.SH SYNOPSIS
+.B rcc
+[\fIoptions\fR] \fIfile.c\fR...
+.SH DESCRIPTION
+.B rcc
+compiles C source straight to a native executable. It does not call out to
+.BR as ,
+.BR ld
+or
+.BR cc .
+Lexing, preprocessing, parsing, type checking, code generation, assembly and
+linking are all built in, so a single static binary is enough to build programs.
+.SH OPTIONS
+.TP
+.BI \-o " file"
+Output file. Defaults to \fBa.out\fR; on Windows targets the default is
+\fBa.exe\fR.
+.TP
+.B \-c
+Produce an object file only.
+.TP
+.B \-S
+Pro textual assembly only. The dialect follows the selected target
+(Linux ELF, Windows COFF).
+.TP
+.B \-E
+Run the preprocessor only; the result goes to standard output.
+.TP
+.BI \-I " dir"
+Append an include search directory.
+.TP
+.BI \-D " name[=val]"
+Define a macro on the command line.
+.TP
+.BI \-O "n"
+Peephole optimization, n is 1 or 2. Default is 0.
+.TP
+.BI \-\-target= " t"
+Select the target:
+.BR linux " (default, host ABI),"
+.BR windows " (Win64 PE32+),"
+.BR win32 " (Win32 PE32),"
+.BR aarch64 ,
+.BR i386 ,
+.BR armv7 .
+.TP
+.B \-v
+Print the link steps and how many instructions were optimized away.
+.SH ENVIRONMENT
+.TP
+.B RCC_INCLUDE
+Force the include directory.
+.TP
+.B RCC_HOME
+Install root used by the install scripts (the compiler itself does not read it).
+.SH FILES
+.TP
+.I /usr/lib/rcc/<version>/include
+Headers shipped with the package, found next to the binary automatically.
+.SH EXAMPLES
+.nf
+  rcc hello.c                 # produce a.out
+  rcc -O2 demo.c -o demo
+  rcc --target=windows app.c -o app.exe
+  rcc --target=win32 app.c -o app32.exe
+  rcc --target=aarch64 lib.c -o lib.out
+  rcc -S t.c                  # inspect the assembly
+.fi
+.SH LIMITS
+This is a C compiler only; there is no C++ frontend, and the macOS Mach-O
+target is out of scope.
+.IP
+Structure arguments use rcc's own convention (pointer to a caller copy plus a
+callee copy); this is correct inside rcc-compiled code but is not the platform
+ABI.
+.IP
+.B long double
+is accepted but stored as
+.BR double .
+.IP
+.B setjmp\fR/\fBlongjmp\fR is work in progress; threads and sockets are not in
+the bundled library.
+.IP
+.B typeof_unqual
+and
+.BR #embed
+are not implemented.
+.IP
+The Win32 PE32 products are verified from the Linux host and under wine32;
+the 32-bit host rcc.exe still needs a real machine.
+.SH SEE ALSO
+.BR gcc (1),
+.BR clang (1)

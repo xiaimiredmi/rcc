@@ -1,0 +1,3034 @@
+// Built-in runtime: crt0 (_start) + syscall wrappers + a minimal C library
+// (printf / strings / memory).
+// The point: no glibc, no external linker, yet a working executable.
+
+use crate::a64;
+use crate::assembler::{self, Object};
+use crate::codegen::Codegen;
+use crate::codegen_a64::CodegenA64;
+use crate::parser::Parser;
+use crate::preprocess::Preprocessor;
+use crate::types::Abi;
+use std::path::PathBuf;
+
+/// Linux x86-64: entry point + syscalls + variadic shims
+const CRT_SYSV: &str = r#"
+.text
+.globl _start
+_start:
+  xor %rbp, %rbp
+  mov (%rsp), %rdi
+  lea 8(%rsp), %rsi
+  mov %rdi, %rax
+  shl $3, %rax
+  add $16, %rax
+  add %rsp, %rax
+  mov %rax, __rcc_environ(%rip)
+  and $-16, %rsp
+  call main
+  mov %eax, %edi
+  call exit
+  hlt
+
+.globl _exit
+_exit:
+  mov $60, %eax
+  syscall
+  hlt
+
+.globl __sys_write
+__sys_write:
+  mov $1, %eax
+  syscall
+  ret
+
+.globl __sys_open
+__sys_open:
+  mov $2, %eax
+  mov $438, %edx
+  syscall
+  ret
+
+.globl __sys_close
+__sys_close:
+  mov $3, %eax
+  syscall
+  ret
+
+.globl __sys_write_fd
+__sys_write_fd:
+  mov $1, %eax
+  syscall
+  ret
+
+.globl __sys_read
+__sys_read:
+  mov $0, %eax
+  syscall
+  ret
+
+.globl __sys_brk
+__sys_brk:
+  mov $12, %eax
+  syscall
+  ret
+
+.globl __sys_unlink
+__sys_unlink:
+  mov %rdi, %rsi
+  mov $-100, %rdi
+  mov $0, %rdx
+  mov $263, %eax
+  syscall
+  ret
+
+.globl __sys_rename
+__sys_rename:
+  mov %rsi, %r10
+  mov %rdi, %rsi
+  mov $-100, %rdi
+  mov $-100, %rdx
+  mov $264, %eax
+  syscall
+  ret
+
+.globl __sys_time
+__sys_time:
+  mov $201, %eax
+  syscall
+  ret
+
+.globl __sys_clock_gettime
+__sys_clock_gettime:
+  mov $228, %eax
+  syscall
+  ret
+
+.globl __sys_lseek
+__sys_lseek:
+  mov $8, %eax
+  syscall
+  ret
+
+.globl fprintf
+fprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rdi, -64(%rbp)
+  mov %rsi, -72(%rbp)
+  mov %rdx, -48(%rbp)
+  mov %rcx, -40(%rbp)
+  mov %r8, -32(%rbp)
+  mov %r9, -24(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -64(%rbp), %rdi
+  mov (%rdi), %rdi
+  mov -72(%rbp), %rsi
+  call __rcc_vfprintf2
+  leave
+  ret
+
+
+.globl __rcc_vla
+__rcc_vla:
+  push %rbp
+  mov %rsp, %rbp
+  mov %rdi, %rax
+  add $15, %rax
+  and $-16, %rax
+  sub %rax, %rsp
+  mov %rsp, %rax
+  leave
+  ret
+
+# setjmp(env in %rdi): save callee-saved regs, SP and return address; return 0
+.globl setjmp
+setjmp:
+  mov %rbx, 0(%rdi)
+  mov %rbp, 8(%rdi)
+  mov %r12, 16(%rdi)
+  mov %r13, 24(%rdi)
+  mov %r14, 32(%rdi)
+  mov %r15, 40(%rdi)
+  mov %rsp, 48(%rdi)
+  mov (%rsp), %rax
+  mov %rax, 56(%rdi)
+  xor %eax, %eax
+  ret
+
+# longjmp(env in %rdi, val in %rsi): restore state, return to saved setjmp
+.globl longjmp
+longjmp:
+  mov 0(%rdi), %rbx
+  mov 8(%rdi), %rbp
+  mov 16(%rdi), %r12
+  mov 24(%rdi), %r13
+  mov 32(%rdi), %r14
+  mov 40(%rdi), %r15
+  mov 48(%rdi), %rsp
+  mov 56(%rdi), %rax
+  push %rax
+  mov %rsi, %rax
+  test %rax, %rax
+  jnz lj_done
+  mov $1, %eax
+lj_done:
+  ret
+.globl printf
+printf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rsi, -48(%rbp)
+  mov %rdx, -40(%rbp)
+  mov %rcx, -32(%rbp)
+  mov %r8, -24(%rbp)
+  mov %r9, -16(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $5, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  call __rcc_vprintf2
+  leave
+  ret
+
+.globl sprintf
+sprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rdi, -64(%rbp)
+  mov %rsi, -72(%rbp)
+  mov %rdx, -48(%rbp)
+  mov %rcx, -40(%rbp)
+  mov %r8, -32(%rbp)
+  mov %r9, -24(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -64(%rbp), %rdi
+  mov $2000000000, %esi
+  mov -72(%rbp), %rdx
+  call __rcc_format2
+  leave
+  ret
+
+.globl snprintf
+snprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rdi, -64(%rbp)
+  mov %rsi, -72(%rbp)
+  mov %rdx, -80(%rbp)
+  mov %rcx, -48(%rbp)
+  mov %r8, -40(%rbp)
+  mov %r9, -32(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $3, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -64(%rbp), %rdi
+  mov -72(%rbp), %esi
+  mov -80(%rbp), %rdx
+  call __rcc_format2
+  leave
+  ret
+
+.globl scanf
+scanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  mov %rsi, -48(%rbp)
+  mov %rdx, -40(%rbp)
+  mov %rcx, -32(%rbp)
+  mov %r8, -24(%rbp)
+  mov %r9, -16(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $5, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $0, __rcc_scan_mode(%rip)
+  mov $0, __rcc_scan_src(%rip)
+  call __rcc_vscan
+  leave
+  ret
+
+.globl sscanf
+sscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  mov %rdx, -48(%rbp)
+  mov %rcx, -40(%rbp)
+  mov %r8, -32(%rbp)
+  mov %r9, -24(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $1, __rcc_scan_mode(%rip)
+  mov %rdi, __rcc_scan_src(%rip)
+  mov %rsi, %rdi
+  call __rcc_vscan
+  leave
+  ret
+
+.globl fscanf
+fscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  mov %rdx, -48(%rbp)
+  mov %rcx, -40(%rbp)
+  mov %r8, -32(%rbp)
+  mov %r9, -24(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  lea 16(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $2, __rcc_scan_mode(%rip)
+  mov %rdi, __rcc_scan_src(%rip)
+  mov %rsi, %rdi
+  call __rcc_vscan
+  leave
+  ret
+"#;
+
+/// macOS x86-64: identical instructions to SysV, only the syscall numbers
+/// change to the BSD set
+/// (write=0x2000004 read=0x2000003 exit=0x2000001; no brk, so the built-in
+/// malloc uses a static heap)
+fn crt_macho_x64() -> String {
+    CRT_SYSV
+        .replace("  mov $60, %eax\n  syscall", "  mov $0x2000001, %eax\n  syscall")
+        .replace("  mov $1, %eax\n  syscall", "  mov $0x2000004, %eax\n  syscall")
+        .replace("  mov $0, %eax\n  syscall", "  mov $0x2000003, %eax\n  syscall")
+        .replace("  mov $12, %eax\n  syscall", "  xor %eax, %eax")
+}
+
+/// Windows x86-64: entry point + kernel32 WriteFile/ExitProcess via the IAT
+const CRT_WIN: &str = r#"
+.text
+.globl mainCRTStartup
+mainCRTStartup:
+  sub $40, %rsp
+  call main
+  mov %eax, %ebx
+  call __rcc_flush
+  mov %ebx, %ecx
+  call *ExitProcess(%rip)
+  hlt
+
+.globl _exit
+_exit:
+  mov %ecx, %ebx
+  sub $40, %rsp
+  call __rcc_flush
+  mov %ebx, %ecx
+  call *ExitProcess(%rip)
+  hlt
+
+.globl __rcc_flush
+__rcc_flush:
+  sub $40, %rsp
+  mov $-11, %ecx
+  call *GetStdHandle(%rip)
+  mov %rax, %rcx
+  call *FlushFileBuffers(%rip)
+  mov $1, %ecx
+  call *Sleep(%rip)
+  add $40, %rsp
+  ret
+
+.globl __rcc_CreateFileA
+__rcc_CreateFileA:
+  jmp *CreateFileA(%rip)
+
+.globl __rcc_CloseHandle
+__rcc_CloseHandle:
+  jmp *CloseHandle(%rip)
+
+.globl __rcc_WriteFile
+__rcc_WriteFile:
+  jmp *WriteFile(%rip)
+
+.globl __rcc_ReadFile
+__rcc_ReadFile:
+  jmp *ReadFile(%rip)
+
+.globl __rcc_GetStdHandle
+__rcc_GetStdHandle:
+  jmp *GetStdHandle(%rip)
+
+.globl __rcc_DeleteFileA
+__rcc_DeleteFileA:
+  jmp *DeleteFileA(%rip)
+
+.globl __rcc_MoveFileA
+__rcc_MoveFileA:
+  jmp *MoveFileA(%rip)
+
+.globl __sys_write
+__sys_write:
+  push %rbp
+  mov %rsp, %rbp
+  sub $64, %rsp
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -24(%rbp)
+  mov $-11, %ecx
+  call *GetStdHandle(%rip)
+  mov %rax, %rcx
+  mov -16(%rbp), %rdx
+  mov -24(%rbp), %r8
+  lea -40(%rbp), %r9
+  movq $0, 32(%rsp)
+  call *WriteFile(%rip)
+  mov -40(%rbp), %rax
+  leave
+  ret
+
+.globl __rcc_vla
+__rcc_vla:
+  push %rbp
+  mov %rsp, %rbp
+  mov %rcx, %rax
+  add $15, %rax
+  and $-16, %rax
+  sub %rax, %rsp
+  mov %rsp, %rax
+  leave
+  ret
+
+.globl printf
+printf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $128, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rdx, -48(%rbp)
+  mov %r8, -40(%rbp)
+  mov %r9, -32(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $3, __rcc_nreg(%rip)
+  movl $1, __rcc_fi0(%rip)
+  movl $1, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  call __rcc_vprintf2
+  leave
+  ret
+
+.globl sprintf
+sprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -48(%rbp)
+  mov %r9, -40(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $2, __rcc_nreg(%rip)
+  movl $2, __rcc_fi0(%rip)
+  movl $2, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -8(%rbp), %rcx
+  mov $2000000000, %edx
+  mov -16(%rbp), %r8
+  call __rcc_format2
+  leave
+  ret
+
+.globl snprintf
+snprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -24(%rbp)
+  mov %r9, -48(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $1, __rcc_nreg(%rip)
+  movl $3, __rcc_fi0(%rip)
+  movl $3, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -8(%rbp), %rcx
+  mov -16(%rbp), %edx
+  mov -24(%rbp), %r8
+  call __rcc_format2
+  leave
+  ret
+
+.globl scanf
+scanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  mov %rdx, -48(%rbp)
+  mov %r8, -40(%rbp)
+  mov %r9, -32(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $3, __rcc_nreg(%rip)
+  # vscan counts scanned pointers from 0 (fmt is not counted), so the
+  # register/stack bases must be 0 here; the printf-style rbase=1 would
+  # otherwise index regs[-1] and fault on the first pointer.
+  movl $0, __rcc_fi0(%rip)
+  movl $0, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $0, __rcc_scan_mode(%rip)
+  mov $0, __rcc_scan_src(%rip)
+  call __rcc_vscan
+  leave
+  ret
+
+.globl sscanf
+sscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  mov %r8, -48(%rbp)
+  mov %r9, -40(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $2, __rcc_nreg(%rip)
+  movl $0, __rcc_fi0(%rip)
+  movl $0, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $1, __rcc_scan_mode(%rip)
+  mov %rcx, __rcc_scan_src(%rip)
+  mov %rdx, %rcx
+  call __rcc_vscan
+  leave
+  ret
+
+.globl fscanf
+fscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  mov %r8, -48(%rbp)
+  mov %r9, -40(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $2, __rcc_nreg(%rip)
+  movl $0, __rcc_fi0(%rip)
+  movl $0, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $2, __rcc_scan_mode(%rip)
+  mov %rcx, __rcc_scan_src(%rip)
+  mov %rdx, %rcx
+  call __rcc_vscan
+  leave
+  ret
+"#;
+
+/// Minimal C library, compiled by rcc itself
+const LIBC: &str = r#"
+typedef struct _RCC_FILE FILE;
+int __sys_write(int fd, char *buf, long n);
+long __sys_brk(long addr);
+char *malloc(long n);
+void free(char *p);
+long __sys_time(void *t);
+long __sys_clock_gettime(long clk_id, void *ts);
+long __sys_lseek(long fd, long off, int whence);
+int __rcc_vfprintf2(long fd, char *fmt);
+struct timespec { long tv_sec; long tv_nsec; };
+void _exit(int code);
+void __rcc_divzero(void);
+int __rcc_format2(char *buf, int cap, char *fmt);
+int __rcc_vprintf2(char *fmt);
+long *__rcc_regs;
+int __rcc_nreg;
+int __rcc_rbase;
+long *__rcc_stk;
+// environment pointer captured by _start (x86-64 SysV); other backends leave 0
+char **__rcc_environ;
+// scanf source: 0 = stdin, 1 = memory string, 2 = FILE*
+int __rcc_scan_mode;
+char *__rcc_scan_src;
+// On Win64 the floating point register index equals the argument position,
+// so fixed arguments such as fmt consume the low numbers
+int __rcc_fi0;
+#ifdef __RCC_FLOAT__
+// xmm0..xmm7 saved by variadic calls (this is where %f reads from)
+double __rcc_fregs[8];
+int __rcc_nfreg;
+#endif
+
+#ifdef __RCC_I386__
+static long __rcci_i(void);
+static double __rcci_d(void);
+#endif
+
+char __rcc_outbuf[8192];
+
+static long __sl(char *s) {
+    long n = 0;
+    while (s[n]) n = n + 1;
+    return n;
+}
+
+static int __put(char *buf, int cap, int pos, char c) {
+    if (pos < cap - 1) buf[pos] = c;
+    return pos + 1;
+}
+
+static int __puts2(char *buf, int cap, int pos, char *s) {
+    while (*s) {
+        pos = __put(buf, cap, pos, *s);
+        s = s + 1;
+    }
+    return pos;
+}
+
+static int __pad(char *buf, int cap, int pos, int n, char c) {
+    while (n > 0) {
+        pos = __put(buf, cap, pos, c);
+        n = n - 1;
+    }
+    return pos;
+}
+
+static int __hexdig(long d, int upper) {
+    if (d < 10) return 48 + (int)d;
+    if (upper) return 55 + (int)d;
+    return 87 + (int)d;
+}
+
+static int __fmt_udec(char *buf, int cap, int pos, unsigned long v, int w, int zf, int lj) {
+    // Unsigned decimal: the value is printed as a bit pattern, so magnitudes
+    // above the signed range stay positive instead of wrapping to "-"
+    char tmp[32];
+    int n = 0;
+    int total = 0;
+    int i = 0;
+    if (v == 0) {
+        tmp[0] = 48;
+        n = 1;
+    }
+    while (v > 0) {
+        tmp[n] = (char)(48 + (int)(v % 10));
+        n = n + 1;
+        v = v / 10;
+    }
+    total = n;
+    if (w > total && !lj) pos = __pad(buf, cap, pos, w - total, zf ? '0' : ' ');
+    i = n - 1;
+    while (i >= 0) {
+        pos = __put(buf, cap, pos, tmp[i]);
+        i = i - 1;
+    }
+    if (w > total && lj) pos = __pad(buf, cap, pos, w - total, ' ');
+    return pos;
+}
+
+static int __fmt_dec(char *buf, int cap, int pos, long v, int w, int zf, int lj, int plus) {
+    char tmp[32];
+    unsigned long u;
+    int n = 0;
+    int neg = 0;
+    int total;
+    int i = 0;
+    u = (unsigned long)v;
+    if (v < 0) {
+        neg = 1;
+        // Negate in unsigned arithmetic so the most negative value does not
+        // overflow and collapse to an empty digit string
+        u = (unsigned long)0 - u;
+    }
+    if (u == 0) {
+        tmp[0] = 48;
+        n = 1;
+    }
+    while (u > 0) {
+        tmp[n] = (char)(48 + (int)(u % 10));
+        n = n + 1;
+        u = u / 10;
+    }
+    total = n + ((neg || plus) ? 1 : 0);
+    if (w > total && !lj && !zf) pos = __pad(buf, cap, pos, w - total, ' ');
+    if (neg) pos = __put(buf, cap, pos, '-');
+    else if (plus) pos = __put(buf, cap, pos, '+');
+    if (w > total && !lj && zf) pos = __pad(buf, cap, pos, w - total, '0');
+    i = n - 1;
+    while (i >= 0) {
+        pos = __put(buf, cap, pos, tmp[i]);
+        i = i - 1;
+    }
+    if (w > total && lj) pos = __pad(buf, cap, pos, w - total, ' ');
+    return pos;
+}
+
+static int __fmt_hex(char *buf, int cap, int pos, long v, int upper, int w, int lj, int zf, int alt) {
+    char tmp[24];
+    int n = 0;
+    int i = 0;
+    int pre = 0;
+    long v0 = v;
+    if (v < 0) {
+        for (i = 0; i < 16; i = i + 1) {
+            tmp[n] = (char)__hexdig(v & 15, upper);
+            n = n + 1;
+            v = v >> 4;
+        }
+    } else if (v == 0) {
+        tmp[0] = 48;
+        n = 1;
+    } else {
+        while (v != 0) {
+            tmp[n] = (char)__hexdig(v & 15, upper);
+            n = n + 1;
+            v = v >> 4;
+        }
+    }
+    if (alt && v0 != 0) pre = 2;
+    if (w > n + pre && !lj && !zf) pos = __pad(buf, cap, pos, w - n - pre, ' ');
+    if (pre) {
+        pos = __put(buf, cap, pos, '0');
+        pos = __put(buf, cap, pos, upper ? 'X' : 'x');
+    }
+    if (w > n + pre && !lj && zf) pos = __pad(buf, cap, pos, w - n - pre, '0');
+    i = n - 1;
+    while (i >= 0) {
+        pos = __put(buf, cap, pos, tmp[i]);
+        i = i - 1;
+    }
+    if (w > n + pre && lj) pos = __pad(buf, cap, pos, w - n - pre, ' ');
+    return pos;
+}
+
+static int __fmt_oct(char *buf, int cap, int pos, long v, int w, int lj, int alt) {
+    char tmp[32];
+    int n = 0;
+    int i = 0;
+    long v0 = v;
+    if (v == 0) {
+        tmp[0] = 48;
+        n = 1;
+    }
+    while (v != 0) {
+        tmp[n] = (char)(48 + (int)(v & 7));
+        n = n + 1;
+        v = v >> 3;
+        if (n >= 22) break;
+    }
+    if (alt && v0 != 0) {
+        pos = __put(buf, cap, pos, '0');
+    }
+    if (w > n && !lj) pos = __pad(buf, cap, pos, w - n, '0');
+    i = n - 1;
+    while (i >= 0) {
+        pos = __put(buf, cap, pos, tmp[i]);
+        i = i - 1;
+    }
+    if (w > n && lj) pos = __pad(buf, cap, pos, w - n, ' ');
+    return pos;
+}
+
+#ifdef __RCC_FLOAT__
+static void __rcc_argd(int i, double *out) {
+#ifdef __RCC_I386__
+    // cdecl: doubles sit in the stack argument area, eight bytes each
+    *out = __rcci_d();
+    i = i;
+#elif defined(__RCC_WIN64__)
+    // On Win64 i is the argument position; positions 0..3 live in xmm0..3 and
+    // everything beyond that is passed on the stack, one slot per argument
+    if (i < 4) *out = __rcc_fregs[i];
+    else *out = ((double *)__rcc_stk)[i - 4];
+#else
+    if (i < __rcc_nfreg && i < 8) *out = __rcc_fregs[i];
+    else *out = 0.0;
+#endif
+}
+
+// Scientific notation output: %e / %.2e. Normalize to [1,10), round to prec
+// fractional digits, then emit d.ddde±xx.
+static int __fmt_exp(char *buf, int cap, int pos, double *pv, int prec, int w, int zf, int lj, int upper, int plus) {
+    double v = *pv;
+    char tmp[96];
+    char fd[20];
+    int neg = 0;
+    int exp = 0;
+    int i = 0;
+    int n = 0;
+    int k;
+    int total;
+    char sg = 0;
+    double s;
+    double m;
+    long long r;
+    long long fr;
+    if (v < 0.0) {
+        neg = 1;
+        v = -v;
+    }
+    if (prec > 17) prec = 17;
+    if (prec < 0) prec = 0;
+    if (v == 0.0) {
+        tmp[i] = '0';
+        i = i + 1;
+        if (prec > 0) {
+            tmp[i] = '.';
+            i = i + 1;
+            for (k = 0; k < prec; k = k + 1) {
+                tmp[i] = '0';
+                i = i + 1;
+            }
+        }
+        tmp[i] = upper ? 'E' : 'e';
+        i = i + 1;
+        tmp[i] = '+';
+        i = i + 1;
+        tmp[i] = '0';
+        i = i + 1;
+        tmp[i] = '0';
+        i = i + 1;
+    } else {
+        while (v >= 10.0) {
+            v = v / 10.0;
+            exp = exp + 1;
+        }
+        while (v < 1.0) {
+            v = v * 10.0;
+            exp = exp - 1;
+        }
+        s = 1.0;
+        for (k = 0; k < prec; k = k + 1) s = s * 10.0;
+        m = v * s + 0.5;
+        r = (long long)m;
+        if (r >= (long long)(10.0 * s)) {
+            r = r / 10;
+            exp = exp + 1;
+        }
+        tmp[i] = (char)(48 + (int)(r / (long long)s));
+        i = i + 1;
+        if (prec > 0) {
+            tmp[i] = '.';
+            i = i + 1;
+            fr = r % (long long)s;
+            for (k = prec - 1; k >= 0; k = k - 1) {
+                fd[k] = (char)(48 + (int)(fr % 10));
+                fr = fr / 10;
+            }
+            for (k = 0; k < prec; k = k + 1) {
+                tmp[i] = fd[k];
+                i = i + 1;
+            }
+        }
+        tmp[i] = upper ? 'E' : 'e';
+        i = i + 1;
+        if (exp < 0) {
+            tmp[i] = '-';
+            i = i + 1;
+            exp = -exp;
+        } else {
+            tmp[i] = '+';
+            i = i + 1;
+        }
+        if (exp >= 100) {
+            tmp[i] = (char)(48 + exp / 100);
+            i = i + 1;
+        }
+        tmp[i] = (char)(48 + (exp / 10) % 10);
+        i = i + 1;
+        tmp[i] = (char)(48 + exp % 10);
+        i = i + 1;
+    }
+    n = i;
+    if (neg) sg = '-';
+    else if (plus) sg = '+';
+    total = n + (sg ? 1 : 0);
+    if (w > total && !lj && !zf) pos = __pad(buf, cap, pos, w - total, ' ');
+    if (sg) pos = __put(buf, cap, pos, sg);
+    if (w > total && !lj && zf) pos = __pad(buf, cap, pos, w - total, '0');
+    for (k = 0; k < n; k = k + 1) {
+        pos = __put(buf, cap, pos, tmp[k]);
+    }
+    if (w > total && lj) pos = __pad(buf, cap, pos, w - total, ' ');
+    return pos;
+}
+
+// Fixed point output: %f / %.2f. Round to prec digits first, then split into
+// integer and fraction parts
+static int __fmt_fixed(char *buf, int cap, int pos, double *pv, int prec, int w, int zf, int lj) {
+    // The whole value is rendered from the double without ever scaling it:
+    // scaling by 10^prec overflows the integer path for large magnitudes.
+    // Integer digits come from repeated subtraction of exact powers of ten,
+    // then the fraction is pulled out one digit at a time and rounded at the
+    // end, so the result is correct for the full 64-bit range.
+    double v = *pv;
+    char tmp[80];
+    char dig[40];
+    char fd[20];
+    int n = 0;
+    int i = 0;
+    int j;
+    int neg = 0;
+    int nd = 0;
+    int roundup = 0;
+    double rem;
+    double p;
+    if (v < 0.0) {
+        neg = 1;
+        v = -v;
+    }
+    if (prec > 17) prec = 17;
+    if (prec < 0) prec = 0;
+    // Powers of ten stay exact in a double up to 1e22, which bounds the range
+    // the digit walk can cover; far larger magnitudes are saturated
+    if (v > 1e22) v = 1e22;
+    rem = v;
+    p = 1.0;
+    while (p * 10.0 <= rem) p = p * 10.0;
+    while (p >= 1.0) {
+        int d = 0;
+        while (rem >= p && d < 9) {
+            rem = rem - p;
+            d = d + 1;
+        }
+        dig[nd] = (char)(48 + d);
+        nd = nd + 1;
+        p = p / 10.0;
+    }
+    for (j = 0; j < prec; j++) {
+        int d;
+        rem = rem * 10.0;
+        d = (int)rem;
+        fd[j] = (char)(48 + d);
+        rem = rem - (double)d;
+    }
+    if (rem > 0.5) {
+        roundup = 1;
+    } else if (rem == 0.5) {
+        // Round half to even, matching glibc
+        int last = 0;
+        if (prec > 0) last = fd[prec - 1] - 48;
+        else last = dig[nd - 1] - 48;
+        if ((last % 2) != 0) roundup = 1;
+    }
+    if (roundup) {
+        int carry = 1;
+        int k = prec - 1;
+        while (k >= 0 && carry) {
+            int d = fd[k] - 48 + 1;
+            if (d >= 10) {
+                fd[k] = '0';
+            } else {
+                fd[k] = (char)(48 + d);
+                carry = 0;
+            }
+            k = k - 1;
+        }
+        k = nd - 1;
+        while (k >= 0 && carry) {
+            int d = dig[k] - 48 + 1;
+            if (d >= 10) {
+                dig[k] = '0';
+            } else {
+                dig[k] = (char)(48 + d);
+                carry = 0;
+            }
+            k = k - 1;
+        }
+        if (carry) {
+            int m = nd;
+            while (m > 0) {
+                dig[m] = dig[m - 1];
+                m = m - 1;
+            }
+            dig[0] = '1';
+            nd = nd + 1;
+        }
+    }
+    j = prec - 1;
+    while (j >= 0) {
+        tmp[i] = fd[j];
+        i = i + 1;
+        j = j - 1;
+    }
+    if (prec > 0) {
+        tmp[i] = '.';
+        i = i + 1;
+    }
+    j = nd - 1;
+    while (j >= 0) {
+        tmp[i] = dig[j];
+        i = i + 1;
+        j = j - 1;
+    }
+    if (neg) {
+        tmp[i] = '-';
+        i = i + 1;
+    }
+    n = i;
+    if (w > n && !lj) pos = __pad(buf, cap, pos, w - n, zf ? '0' : ' ');
+    i = n - 1;
+    while (i >= 0) {
+        pos = __put(buf, cap, pos, tmp[i]);
+        i = i - 1;
+    }
+    if (w > n && lj) pos = __pad(buf, cap, pos, w - n, ' ');
+    return pos;
+}
+
+// %g / %G: shortest of %e and %f, with trailing zeros stripped unless '#'
+// is given. prec is the number of significant digits (default 6, 0 means 1).
+// In the %f branch the value is < 10^prec <= 10^17, so the scaled integer
+// never overflows a long long.
+static int __fmt_g(char *buf, int cap, int pos, double *pv, int prec, int w, int zf, int lj, int upper, int plus, int alt) {
+    double v = *pv;
+    double a;
+    double rem;
+    double p;
+    int exp = 0;
+    int P;
+    int use_exp;
+    int nfrac;
+    int ipart;
+    char tmp[96];
+    char fd[20];
+    char idig[24];
+    int neg = 0;
+    int i = 0;
+    int n;
+    int k;
+    int kk;
+    int nd;
+    int roundup;
+    int carry;
+    int d;
+    int last;
+    char sg = 0;
+    int total;
+
+    P = (prec == 0) ? 1 : prec;
+    if (P > 17) P = 17;
+    if (v < 0.0) {
+        neg = 1;
+        v = -v;
+    }
+    a = v;
+    if (a != 0.0) {
+        while (a >= 10.0) {
+            a = a / 10.0;
+            exp = exp + 1;
+        }
+        while (a < 1.0) {
+            a = a * 10.0;
+            exp = exp - 1;
+        }
+    }
+    use_exp = (exp < -4 || exp >= P) ? 1 : 0;
+    nfrac = use_exp ? (P - 1) : (P - 1 - exp);
+    if (nfrac > 17) nfrac = 17;
+    if (nfrac < 0) nfrac = 0;
+
+    if (use_exp) {
+        // Render the normalized mantissa a in [1,10) digit by digit (no 64-bit
+        // integer math, so this also works on the ILP32 backends).
+        ipart = (int)a;
+        rem = a - (double)ipart;
+        for (k = 0; k < nfrac + 1; k = k + 1) {
+            rem = rem * 10.0;
+            d = (int)rem;
+            fd[k] = (char)(48 + d);
+            rem = rem - (double)d;
+        }
+        roundup = (fd[nfrac] >= '5') ? 1 : 0;
+        if (roundup) {
+            carry = 1;
+            kk = nfrac - 1;
+            while (kk >= 0 && carry) {
+                d = fd[kk] - 48 + 1;
+                if (d >= 10) {
+                    fd[kk] = '0';
+                } else {
+                    fd[kk] = (char)(48 + d);
+                    carry = 0;
+                }
+                kk = kk - 1;
+            }
+            if (carry) {
+                ipart = ipart + 1;
+                if (ipart >= 10) {
+                    ipart = 1;
+                    exp = exp + 1;
+                }
+            }
+        }
+        tmp[0] = (char)(48 + ipart);
+        i = 1;
+        if (nfrac > 0) {
+            tmp[i] = '.';
+            i = i + 1;
+            for (k = 0; k < nfrac; k = k + 1) {
+                tmp[i] = fd[k];
+                i = i + 1;
+            }
+        }
+        if (!alt) {
+            while (i > 0 && tmp[i - 1] == '0') i = i - 1;
+            if (i > 0 && tmp[i - 1] == '.') i = i - 1;
+        }
+        tmp[i] = upper ? 'E' : 'e';
+        i = i + 1;
+        if (exp < 0) {
+            tmp[i] = '-';
+            i = i + 1;
+            exp = -exp;
+        } else {
+            tmp[i] = '+';
+            i = i + 1;
+        }
+        if (exp >= 100) {
+            tmp[i] = (char)(48 + exp / 100);
+            i = i + 1;
+        }
+        tmp[i] = (char)(48 + (exp / 10) % 10);
+        i = i + 1;
+        tmp[i] = (char)(48 + exp % 10);
+        i = i + 1;
+    } else {
+        // Fixed-point branch: integer digits via exact power-of-ten walk,
+        // then the fraction one digit at a time, then round (half to even).
+        nd = 0;
+        p = 1.0;
+        while (p * 10.0 <= v) p = p * 10.0;
+        while (p >= 1.0) {
+            d = 0;
+            while (v >= p && d < 9) {
+                v = v - p;
+                d = d + 1;
+            }
+            idig[nd] = (char)(48 + d);
+            nd = nd + 1;
+            p = p / 10.0;
+        }
+        for (k = 0; k < nfrac; k = k + 1) {
+            v = v * 10.0;
+            d = (int)v;
+            fd[k] = (char)(48 + d);
+            v = v - (double)d;
+        }
+        if (v > 0.5) {
+            roundup = 1;
+        } else if (v == 0.5) {
+            last = (nfrac > 0) ? (fd[nfrac - 1] - 48) : (idig[nd - 1] - 48);
+            roundup = (last % 2 != 0) ? 1 : 0;
+        } else {
+            roundup = 0;
+        }
+        if (roundup) {
+            carry = 1;
+            kk = nfrac - 1;
+            while (kk >= 0 && carry) {
+                d = fd[kk] - 48 + 1;
+                if (d >= 10) {
+                    fd[kk] = '0';
+                } else {
+                    fd[kk] = (char)(48 + d);
+                    carry = 0;
+                }
+                kk = kk - 1;
+            }
+            kk = nd - 1;
+            while (kk >= 0 && carry) {
+                d = idig[kk] - 48 + 1;
+                if (d >= 10) {
+                    idig[kk] = '0';
+                } else {
+                    idig[kk] = (char)(48 + d);
+                    carry = 0;
+                }
+                kk = kk - 1;
+            }
+            if (carry) {
+                for (kk = nd; kk > 0; kk = kk - 1) idig[kk] = idig[kk - 1];
+                idig[0] = '1';
+                nd = nd + 1;
+            }
+        }
+        i = 0;
+        for (k = 0; k < nd; k = k + 1) {
+            tmp[i] = idig[k];
+            i = i + 1;
+        }
+        if (nfrac > 0) {
+            tmp[i] = '.';
+            i = i + 1;
+            for (k = 0; k < nfrac; k = k + 1) {
+                tmp[i] = fd[k];
+                i = i + 1;
+            }
+        }
+        if (!alt) {
+            while (i > 0 && tmp[i - 1] == '0') i = i - 1;
+            if (i > 0 && tmp[i - 1] == '.') i = i - 1;
+        }
+    }
+
+    n = i;
+    if (neg) sg = '-';
+    else if (plus) sg = '+';
+    total = n + (sg ? 1 : 0);
+    if (w > total && !lj && !zf) pos = __pad(buf, cap, pos, w - total, ' ');
+    if (sg) pos = __put(buf, cap, pos, sg);
+    if (w > total && !lj && zf) pos = __pad(buf, cap, pos, w - total, '0');
+    for (k = 0; k < n; k = k + 1) {
+        pos = __put(buf, cap, pos, tmp[k]);
+    }
+    if (w > total && lj) pos = __pad(buf, cap, pos, w - total, ' ');
+    return pos;
+}
+#endif
+
+#ifdef __RCC_I386__
+// A byte cursor over the stack argument area: integers take four bytes,
+// doubles take eight, and both are consumed strictly in source order
+static char *__rcci_p;
+
+static long __rcci_i(void) {
+    long v;
+    char *p;
+    p = __rcci_p;
+    v = *(long *)p;
+    __rcci_p = p + 4;
+    return v;
+}
+
+static double __rcci_d(void) {
+    double v;
+    char *p;
+    p = __rcci_p;
+    v = *(double *)p;
+    __rcci_p = p + 8;
+    return v;
+}
+#endif
+
+static long __rcc_arg(int i) {
+#ifdef __RCC_I386__
+    i = i;
+    return __rcci_i();
+#else
+    if (i < __rcc_nreg) return __rcc_regs[i];
+    return __rcc_stk[i - __rcc_nreg];
+#endif
+}
+
+// Win64: integers and floats share one argument position counter, and the
+// position number equals the register number
+static long __rcc_argp(int i) {
+    if (i - __rcc_rbase < __rcc_nreg) return __rcc_regs[i - __rcc_rbase];
+    return __rcc_stk[i - __rcc_rbase - __rcc_nreg];
+}
+
+int __rcc_format2(char *buf, int cap, char *fmt) {
+    int pos = 0;
+    int ai = 0;
+    int fi = 0;
+    fi = __rcc_fi0;
+#ifdef __RCC_I386__
+    __rcci_p = (char *)__rcc_stk;
+#endif
+#ifdef __RCC_WIN64__
+    // On Win64 arguments are fetched by the unified position number
+    int pi = __rcc_fi0;
+#endif
+    int lng = 0;
+    int w = 0;
+    int zf = 0;
+    int lj = 0;
+    int plus = 0;
+    int alt = 0;
+    int prec = 0;
+    int has_prec = 0;
+    int slen = 0;
+    int tmpn = 0;
+    char c = 0;
+    char conv = 0;
+    long v = 0;
+    char *sp = 0;
+
+    while (*fmt) {
+        c = *fmt;
+        if (c != 37) {
+            pos = __put(buf, cap, pos, c);
+            fmt = fmt + 1;
+            continue;
+        }
+        fmt = fmt + 1;
+        if (*fmt == 37) {
+            pos = __put(buf, cap, pos, '%');
+            fmt = fmt + 1;
+            continue;
+        }
+        lng = 0;
+        w = 0;
+        zf = 0;
+        lj = 0;
+        plus = 0;
+        alt = 0;
+        prec = 0;
+        has_prec = 0;
+        while (*fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#') {
+            if (*fmt == '-') lj = 1;
+            if (*fmt == '+') plus = 1;
+            if (*fmt == '#') alt = 1;
+            fmt = fmt + 1;
+        }
+        if (*fmt == '0') {
+            zf = 1;
+            fmt = fmt + 1;
+        }
+        while (*fmt >= 48 && *fmt <= 57) {
+            w = w * 10 + (int)(*fmt) - 48;
+            fmt = fmt + 1;
+        }
+        if (*fmt == '.') {
+            has_prec = 1;
+            fmt = fmt + 1;
+            while (*fmt >= 48 && *fmt <= 57) {
+                prec = prec * 10 + (int)(*fmt) - 48;
+                fmt = fmt + 1;
+            }
+        }
+        while (*fmt == 'l') {
+            lng = 1;
+            fmt = fmt + 1;
+        }
+        while (*fmt == 'h' || *fmt == 'z') fmt = fmt + 1;
+        conv = *fmt;
+        if (conv == 0) break;
+        fmt = fmt + 1;
+
+#ifdef __RCC_FLOAT__
+        // Float conversion: the argument comes from the saved xmm area and does
+        // not consume an integer argument slot
+        if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            double dv = 0.0;
+#ifdef __RCC_WIN64__
+            __rcc_argd(pi, &dv);
+            pi = pi + 1;
+#else
+            __rcc_argd(fi, &dv);
+            fi = fi + 1;
+#endif
+            if (!has_prec) prec = 6;
+            if (conv == 'e' || conv == 'E') {
+                pos = __fmt_exp(buf, cap, pos, &dv, prec, w, zf, lj, conv == 'E', plus);
+            } else if (conv == 'g' || conv == 'G') {
+                pos = __fmt_g(buf, cap, pos, &dv, prec, w, zf, lj, conv == 'G', plus, alt);
+            } else {
+                pos = __fmt_fixed(buf, cap, pos, &dv, prec, w, zf, lj);
+            }
+            continue;
+        }
+#endif
+
+#ifdef __RCC_WIN64__
+        v = __rcc_argp(pi);
+        pi = pi + 1;
+#else
+        v = __rcc_arg(ai);
+        ai = ai + 1;
+#endif
+
+        // Without the l modifier treat it as 32-bit, matching C int semantics
+#ifndef __RCC_ILP32__
+        if (!lng && conv != 'p' && conv != 's' && conv != 'c') {
+            if (conv == 'd' || conv == 'i') v = (v << 32) >> 32;
+            else v = v & 4294967295;
+        }
+#endif
+
+        if (conv == 'd' || conv == 'i') {
+            pos = __fmt_dec(buf, cap, pos, v, w, zf, lj, plus);
+        } else if (conv == 'u') {
+            pos = __fmt_udec(buf, cap, pos, v, w, zf, lj);
+        } else if (conv == 'x') {
+            pos = __fmt_hex(buf, cap, pos, v, 0, w, lj, zf, alt);
+        } else if (conv == 'X') {
+            pos = __fmt_hex(buf, cap, pos, v, 1, w, lj, zf, alt);
+        } else if (conv == 'p') {
+            pos = __puts2(buf, cap, pos, "0x");
+            pos = __fmt_hex(buf, cap, pos, v, 0, 0, 0, 0, 0);
+        } else if (conv == 'o') {
+            pos = __fmt_oct(buf, cap, pos, v, w, lj, alt);
+        } else if (conv == 'c') {
+            if (w > 1 && !lj) pos = __pad(buf, cap, pos, w - 1, ' ');
+            pos = __put(buf, cap, pos, (char)v);
+            if (w > 1 && lj) pos = __pad(buf, cap, pos, w - 1, ' ');
+        } else if (conv == 's') {
+            sp = (char *)v;
+            if (sp == 0) sp = "(null)";
+            slen = (int)__sl(sp);
+            if (has_prec && prec < slen) slen = prec;
+            if (w > slen && !lj) pos = __pad(buf, cap, pos, w - slen, ' ');
+            tmpn = 0;
+            while (tmpn < slen) {
+                pos = __put(buf, cap, pos, sp[tmpn]);
+                tmpn = tmpn + 1;
+            }
+            if (w > slen && lj) pos = __pad(buf, cap, pos, w - slen, ' ');
+        } else {
+            pos = __put(buf, cap, pos, '%');
+            pos = __put(buf, cap, pos, conv);
+        }
+        lng = lng;
+    }
+    if (pos < cap) buf[pos] = 0;
+    return pos;
+}
+
+int __rcc_vprintf2(char *fmt) {
+    int n = __rcc_format2(__rcc_outbuf, 8192, fmt);
+    if (n > 8191) n = 8191;
+    __sys_write(1, __rcc_outbuf, n);
+    return n;
+}
+
+int putchar(int c) {
+    char b[8];
+    b[0] = (char)c;
+    __sys_write(1, b, 1);
+    return c;
+}
+
+int puts(char *s) {
+    long n = __sl(s);
+    __sys_write(1, s, n);
+    __sys_write(1, "\n", 1);
+    return 0;
+}
+
+long strlen(char *s) {
+    return __sl(s);
+}
+
+int strcmp(char *a, char *b) {
+    while (*a && *a == *b) {
+        a = a + 1;
+        b = b + 1;
+    }
+    return (int)(*a) - (int)(*b);
+}
+
+int strncmp(char *a, char *b, long n) {
+    long i = 0;
+    while (i < n && a[i] && a[i] == b[i]) i = i + 1;
+    if (i >= n) return 0;
+    return (int)a[i] - (int)b[i];
+}
+
+char *strcpy(char *d, char *s) {
+    char *r = d;
+    while (*s) {
+        *d = *s;
+        d = d + 1;
+        s = s + 1;
+    }
+    *d = 0;
+    return r;
+}
+
+char *strncpy(char *d, char *s, long n) {
+    char *r = d;
+    long i = 0;
+    while (i < n && s[i]) {
+        d[i] = s[i];
+        i = i + 1;
+    }
+    while (i < n) {
+        d[i] = 0;
+        i = i + 1;
+    }
+    return r;
+}
+
+char *strcat(char *d, char *s) {
+    char *p = d;
+    while (*p) p = p + 1;
+    strcpy(p, s);
+    return d;
+}
+
+char *strdup(char *s) {
+    long n = __sl(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) strcpy(p, s);
+    return p;
+}
+
+char *strndup(char *s, unsigned long n) {
+    unsigned long i = 0;
+    char *p;
+    unsigned long j;
+    while (i < n && s[i]) i = i + 1;
+    p = (char *)malloc((long)(i + 1));
+    if (!p) return 0;
+    j = 0;
+    while (j < i) {
+        p[j] = s[j];
+        j = j + 1;
+    }
+    p[i] = 0;
+    return p;
+}
+
+void *memccpy(void *d, void *s, int c, unsigned long n) {
+    char *dd = (char *)d;
+    char *ss = (char *)s;
+    unsigned long i = 0;
+    while (i < n) {
+        dd[i] = ss[i];
+        if (ss[i] == (char)c) return dd + i + 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+char *strncat(char *d, char *s, unsigned long n) {
+    char *p = d;
+    unsigned long i = 0;
+    while (*p) p = p + 1;
+    while (i < n && s[i]) {
+        p[i] = s[i];
+        i = i + 1;
+    }
+    p[i] = 0;
+    return d;
+}
+
+char *strchr(char *s, int c) {
+    while (*s) {
+        if (*s == (char)c) return s;
+        s = s + 1;
+    }
+    if (c == 0) return s;
+    return (char *)0;
+}
+
+char *strrchr(char *s, int c) {
+    char *last = (char *)0;
+    while (*s) {
+        if (*s == (char)c) last = s;
+        s = s + 1;
+    }
+    if (c == 0) return s;
+    return last;
+}
+
+char *strstr(char *h, char *n) {
+    long nl = __sl(n);
+    if (nl == 0) return h;
+    while (*h) {
+        if (strncmp(h, n, nl) == 0) return h;
+        h = h + 1;
+    }
+    return (char *)0;
+}
+
+void *memchr(void *s, int c, unsigned long n) {
+    char *p = (char *)s;
+    unsigned long i = 0;
+    while (i < n) {
+        if (p[i] == (char)c) return p + i;
+        i = i + 1;
+    }
+    return (void *)0;
+}
+
+static char *__rcc_strtok_next;
+
+char *strtok(char *s, char *delim) {
+    char *start;
+    char *p;
+    if (s) __rcc_strtok_next = s;
+    start = __rcc_strtok_next;
+    if (!start) return (char *)0;
+    while (*start && strchr(delim, *start)) start = start + 1;
+    if (!*start) {
+        __rcc_strtok_next = (char *)0;
+        return (char *)0;
+    }
+    p = start;
+    while (*p && !strchr(delim, *p)) p = p + 1;
+    if (*p) {
+        *p = 0;
+        __rcc_strtok_next = p + 1;
+    } else {
+        __rcc_strtok_next = (char *)0;
+    }
+    return start;
+}
+
+char *strerror(int errnum) {
+    switch (errnum) {
+        case 0: return "Success";
+        case 2: return "No such file or directory";
+        case 13: return "Permission denied";
+        case 22: return "Invalid argument";
+        default: return "Unknown error";
+    }
+}
+
+char *memset(char *p, int c, long n) {
+    long i = 0;
+    while (i < n) {
+        p[i] = (char)c;
+        i = i + 1;
+    }
+    return p;
+}
+
+char *memcpy(char *d, char *s, long n) {
+    long i = 0;
+    while (i < n) {
+        d[i] = s[i];
+        i = i + 1;
+    }
+    return d;
+}
+
+char *memmove(char *d, char *s, long n) {
+    if (d == s || n <= 0) return d;
+    if (d < s) {
+        long i = 0;
+        while (i < n) {
+            d[i] = s[i];
+            i = i + 1;
+        }
+    } else {
+        long i = n - 1;
+        while (i >= 0) {
+            d[i] = s[i];
+            i = i - 1;
+        }
+    }
+    return d;
+}
+
+int memcmp(char *a, char *b, long n) {
+    long i = 0;
+    while (i < n) {
+        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+int __rcc_popcount(unsigned long x) {
+    int n = 0;
+    while (x) {
+        n = n + 1;
+        x = x & (x - 1);
+    }
+    return n;
+}
+
+/* Software fallbacks for the kernel ALTERNATIVE hweight helpers; the inline
+ * asm patch blocks are not bound, so the compiler emits these symbols. */
+unsigned int __sw_hweight32(unsigned int w) {
+    unsigned int n = 0;
+    while (w) {
+        n = n + 1;
+        w = w & (w - 1);
+    }
+    return n;
+}
+
+unsigned long __sw_hweight64(unsigned long w) {
+    unsigned long n = 0;
+    while (w) {
+        n = n + 1;
+        w = w & (w - 1);
+    }
+    return n;
+}
+
+static char __heap_area[4194304];
+static long __heap_used = 0;
+// LIFO free list: a freed block's first 8 user bytes hold the next free pointer.
+// The 8-byte size header sits immediately before the user pointer, so realloc
+// can recover the old block size without an external header table.
+static char *__heap_free = 0;
+
+static long __heap_align(long n) { return (n + 15) & -16; }
+
+char *malloc(long n) {
+    char *base;
+    long hdr;
+    char **prev;
+    char *cur;
+    if (n < 0) return 0;
+    hdr = __heap_align(n);
+    // Reuse the first freed block large enough for the request.
+    prev = 0;
+    cur = __heap_free;
+    while (cur) {
+        long sz = *(long *)(cur - 8);
+        char *next = *(char **)cur;
+        if (sz >= hdr) {
+            if (prev) { *(char **)prev = next; } else { __heap_free = next; }
+            *(long *)(cur - 8) = hdr;
+            return cur;
+        }
+        prev = (char **)cur;
+        cur = next;
+    }
+    if (__heap_used + 8 + hdr > 4194304) return 0;
+    base = __heap_area + __heap_used;
+    *(long *)base = hdr;
+    __heap_used = __heap_used + 8 + hdr;
+    return base + 8;
+}
+
+void free(char *p) {
+    if (!p) return;
+    *(char **)p = __heap_free;
+    __heap_free = p;
+}
+
+void *calloc(unsigned long n, unsigned long sz) {
+    unsigned long total;
+    char *p;
+    // Guard against n*sz wrapping around the address width.
+    if (sz != 0 && n > (unsigned long)-1 / sz) return 0;
+    total = n * sz;
+    p = malloc((long)total);
+    if (p) memset(p, 0, (long)total);
+    return p;
+}
+
+void *realloc(void *p, unsigned long n) {
+    char *np;
+    long old;
+    long c;
+    if (!p) return malloc((long)n);
+    old = *(long *)((char *)p - 8);
+    // Shrink or equal: reuse the current block in place.
+    if (old >= (long)n) return p;
+    np = malloc((long)n);
+    if (!np) return 0;
+    c = old;
+    if (c > (long)n) c = (long)n;
+    memcpy(np, p, c);
+    free(p);
+    return np;
+}
+
+void *aligned_alloc(unsigned long align, unsigned long size) {
+    // rcc's heap blocks are 8-byte aligned (the size header precedes the user
+    // pointer), so alignment <= 8 is satisfied directly. Larger alignments are
+    // rejected with NULL rather than silently returning a misaligned pointer.
+    if (align == 0 || (align & (align - 1)) != 0) return 0;
+    if (align > 8) return 0;
+    if (size == 0 || (size & (align - 1)) != 0) return 0;
+    return malloc((long)size);
+}
+
+void free_sized(void *p, unsigned long size) {
+    (void)size;
+    free(p);
+}
+
+void free_aligned_sized(void *p, unsigned long align, unsigned long size) {
+    (void)align;
+    (void)size;
+    free(p);
+}
+
+long time(long *t) {
+#ifdef __RCC_X64__
+    return __sys_time(t);
+#else
+    if (t) *t = 0;
+    return -1;
+#endif
+}
+
+int timespec_get(struct timespec *ts, int base) {
+#ifdef __RCC_X64__
+    if (base == 1 && ts) {
+        if (__sys_clock_gettime(0, ts) == 0) return 1;
+    }
+#else
+    (void)ts;
+    (void)base;
+#endif
+    return 0;
+}
+
+long clock(void) {
+#ifdef __RCC_X64__
+    struct timespec ts;
+    if (__sys_clock_gettime(2, &ts) != 0) return -1;
+    return ts.tv_sec * 1000000L + ts.tv_nsec / 1000L;
+#else
+    return -1;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Minimal double-precision libm, self-contained C.                    */
+/* Correctness first; these are Taylor/argument-reduction series, so   */
+/* performance is secondary and documented.                            */
+/* ------------------------------------------------------------------ */
+static double __rcc_trunc(double x) {
+    if (x > -9.0e18 && x < 9.0e18) return (double)(long)x;
+    return x;
+}
+
+double floor(double x) {
+    double t = __rcc_trunc(x);
+    if (x < 0.0 && t != x) return t - 1.0;
+    return t;
+}
+
+double ceil(double x) {
+    double t = __rcc_trunc(x);
+    if (x > 0.0 && t != x) return t + 1.0;
+    return t;
+}
+
+double trunc(double x) {
+    return __rcc_trunc(x);
+}
+
+double round(double x) {
+    if (x >= 0.0) return floor(x + 0.5);
+    return ceil(x - 0.5);
+}
+
+double fmod(double x, double y) {
+    double q;
+    if (y == 0.0) return 0.0;
+    q = (double)(long)(x / y);
+    return x - q * y;
+}
+
+double exp(double x) {
+    double r;
+    double term;
+    double sum;
+    double n;
+    int k;
+    int i;
+    if (x < -745.0) return 0.0;
+    if (x > 709.0) return 1.7976931348623157e308;
+    k = (int)(x / 0.69314718055994530942);
+    r = x - (double)k * 0.69314718055994530942;
+    sum = 1.0;
+    term = 1.0;
+    for (i = 1; i <= 24; i = i + 1) {
+        term = term * r / (double)i;
+        sum = sum + term;
+    }
+    n = 1.0;
+    if (k >= 0) {
+        for (i = 0; i < k; i = i + 1) n = n * 2.0;
+    } else {
+        for (i = 0; i < -k; i = i + 1) n = n * 0.5;
+    }
+    return sum * n;
+}
+
+double log(double x) {
+    int e = 0;
+    double m = x;
+    double t;
+    double s;
+    double term;
+    int i;
+    if (x <= 0.0) return 0.0;
+    while (m >= 2.0) {
+        m = m * 0.5;
+        e = e + 1;
+    }
+    while (m < 1.0) {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    t = (m - 1.0) / (m + 1.0);
+    s = t;
+    term = t;
+    for (i = 3; i < 40; i = i + 2) {
+        term = term * t * t;
+        s = s + term / (double)i;
+    }
+    return (double)e * 0.69314718055994530942 + 2.0 * s;
+}
+
+double pow(double x, double y) {
+    if (x <= 0.0) return 0.0;
+    return exp(y * log(x));
+}
+
+double sin(double x) {
+    double two_pi = 6.2831853071795864769;
+    double neg = 1.0;
+    int k;
+    double r;
+    double term;
+    double sum;
+    int i;
+    if (x < 0.0) {
+        neg = -1.0;
+        x = -x;
+    }
+    k = (int)(x / two_pi);
+    r = x - (double)k * two_pi;
+    sum = r;
+    term = r;
+    for (i = 1; i <= 10; i = i + 1) {
+        term = -term * r * r / (double)((2 * i) * (2 * i + 1));
+        sum = sum + term;
+    }
+    return neg * sum;
+}
+
+double cos(double x) {
+    double two_pi = 6.2831853071795864769;
+    int k;
+    double r;
+    double term;
+    double sum;
+    int i;
+    if (x < 0.0) x = -x;
+    k = (int)(x / two_pi);
+    r = x - (double)k * two_pi;
+    sum = 1.0;
+    term = 1.0;
+    for (i = 1; i <= 12; i = i + 1) {
+        term = -term * r * r / (double)((2 * i - 1) * (2 * i));
+        sum = sum + term;
+    }
+    return sum;
+}
+
+double tan(double x) {
+    double c = cos(x);
+    if (c == 0.0) return 0.0;
+    return sin(x) / c;
+}
+
+static double __rcc_pi = 3.14159265358979323846;
+
+double atan(double x) {
+    int neg = 0;
+    int inv = 0;
+    int half = 0;
+    double r;
+    double sum;
+    double term;
+    int i;
+    if (x < 0.0) {
+        neg = 1;
+        x = -x;
+    }
+    if (x > 1.0) {
+        inv = 1;
+        x = 1.0 / x;
+    }
+    if (x > 0.5) {
+        // atan(x) = pi/4 + atan((x-1)/(x+1)); |(x-1)/(x+1)| <= 1/3 here, so the
+        // series converges quickly.
+        half = 1;
+        r = (x - 1.0) / (x + 1.0);
+    } else {
+        r = x;
+    }
+    sum = 0.0;
+    term = r;
+    for (i = 0; i < 25; i = i + 1) {
+        double d = (double)(2 * i + 1);
+        double add = term / d;
+        if (i % 2 == 0) sum = sum + add;
+        else sum = sum - add;
+        term = term * r * r;
+    }
+    if (half) sum = sum + __rcc_pi / 4.0;
+    if (inv) sum = __rcc_pi / 2.0 - sum;
+    if (neg) sum = -sum;
+    return sum;
+}
+
+double asin(double x) {
+    double d = 1.0 - x * x;
+    if (d < 0.0) d = 0.0;
+    return atan(x / sqrt(d));
+}
+
+double acos(double x) {
+    return __rcc_pi / 2.0 - asin(x);
+}
+
+double atan2(double y, double x) {
+    if (x > 0.0) return atan(y / x);
+    if (x < 0.0 && y >= 0.0) return atan(y / x) + __rcc_pi;
+    if (x < 0.0 && y < 0.0) return atan(y / x) - __rcc_pi;
+    if (y > 0.0) return __rcc_pi / 2.0;
+    if (y < 0.0) return -__rcc_pi / 2.0;
+    return 0.0;
+}
+
+double sinh(double x) {
+    double e = exp(x);
+    double e2 = exp(-x);
+    return (e - e2) / 2.0;
+}
+
+double cosh(double x) {
+    double e = exp(x);
+    double e2 = exp(-x);
+    return (e + e2) / 2.0;
+}
+
+double tanh(double x) {
+    return sinh(x) / cosh(x);
+}
+
+struct rcc_dr { unsigned long qh; unsigned long ql; unsigned long rh; unsigned long rl; };
+
+static void __rcc_neg128(unsigned long *hi, unsigned long *lo) {
+    unsigned long l = ~(*lo) + 1;
+    *hi = ~(*hi) + ((l == 0) ? 1UL : 0UL);
+    *lo = l;
+}
+
+struct rcc_dr __rcc_udiv128(unsigned long nh, unsigned long nl, unsigned long dh, unsigned long dl) {
+    struct rcc_dr r;
+    unsigned long rhi = 0, rlo = 0, qhi = 0, qlo = 0;
+    int i;
+    if (dh == 0 && dl == 0) { __rcc_divzero(); }
+    for (i = 127; i >= 0; i--) {
+        unsigned long nbit = (nh >> 63) & 1;
+        nh = (nh << 1) | (nl >> 63);
+        nl = nl << 1;
+        unsigned long rc = rlo >> 63;
+        rlo = rlo << 1;
+        rhi = (rhi << 1) | rc;
+        rlo = rlo | nbit;
+        if (rhi > dh || (rhi == dh && rlo >= dl)) {
+            unsigned long slo = rlo;
+            rlo = slo - dl;
+            unsigned long bor = (rlo > slo) ? 1UL : 0UL;
+            rhi = rhi - dh - bor;
+            if (i >= 64) { qhi |= (1UL << (i - 64)); } else { qlo |= (1UL << i); }
+        }
+    }
+    r.qh = qhi;
+    r.ql = qlo;
+    r.rh = rhi;
+    r.rl = rlo;
+    return r;
+}
+
+struct rcc_dr __rcc_sdiv128(unsigned long nh, unsigned long nl, unsigned long dh, unsigned long dl) {
+    int an = (nh >> 63) & 1;
+    int bn = (dh >> 63) & 1;
+    if (an) { __rcc_neg128(&nh, &nl); }
+    if (bn) { __rcc_neg128(&dh, &dl); }
+    struct rcc_dr r = __rcc_udiv128(nh, nl, dh, dl);
+    if (an ^ bn) { __rcc_neg128(&r.qh, &r.ql); }
+    if (an) { __rcc_neg128(&r.rh, &r.rl); }
+    return r;
+}
+
+int atoi(char *s) {
+    int sign = 1;
+    int v = 0;
+    while (*s == ' ') s = s + 1;    if (*s == '-') {
+        sign = -1;
+        s = s + 1;
+    } else if (*s == '+') {
+        s = s + 1;
+    }
+    while (*s >= 48 && *s <= 57) {
+        v = v * 10 + (int)(*s) - 48;
+        s = s + 1;
+    }
+    return v * sign;
+}
+
+long strtol(char *s, char **end, int base) {
+    int sign = 1;
+    long v = 0;
+    char *p = s;
+    int d;
+    if (base == 0) base = 10;
+    while (*p == ' ' || *p == '\t' || *p == '\n') p = p + 1;
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    while (*p) {
+        if (*p >= 48 && *p <= 57) d = (int)(*p) - 48;
+        else if (*p >= 97 && *p <= 122) d = (int)(*p) - 97 + 10;
+        else if (*p >= 65 && *p <= 90) d = (int)(*p) - 65 + 10;
+        else break;
+        if (d >= base) break;
+        v = v * base + d;
+        p = p + 1;
+    }
+    if (end) *end = p;
+    return v * sign;
+}
+
+long atol(char *s) {
+    return strtol(s, 0, 10);
+}
+
+unsigned long strtoul(char *s, char **end, int base) {
+    int sign = 1;
+    unsigned long v = 0;
+    char *p = s;
+    int d;
+    if (base == 0) base = 10;
+    while (*p == ' ' || *p == '\t' || *p == '\n') p = p + 1;
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    while (*p) {
+        if (*p >= 48 && *p <= 57) d = (int)(*p) - 48;
+        else if (*p >= 97 && *p <= 122) d = (int)(*p) - 97 + 10;
+        else if (*p >= 65 && *p <= 90) d = (int)(*p) - 65 + 10;
+        else break;
+        if (d >= base) break;
+        v = v * (unsigned long)base + (unsigned long)d;
+        p = p + 1;
+    }
+    if (end) *end = p;
+    if (sign < 0) v = 0 - v;
+    return v;
+}
+
+long long strtoll(char *s, char **end, int base) {
+    return (long long)strtol(s, end, base);
+}
+
+unsigned long long strtoull(char *s, char **end, int base) {
+    return (unsigned long long)strtoul(s, end, base);
+}
+
+double strtod(char *s, char **end) {
+    int sign = 1;
+    double v = 0.0;
+    double frac = 0.0;
+    double scale = 0.1;
+    int exp = 0;
+    int expsign = 1;
+    int any = 0;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n') p = p + 1;
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10.0 + (double)(*p - '0');
+        any = 1;
+        p = p + 1;
+    }
+    if (*p == '.') {
+        p = p + 1;
+        while (*p >= '0' && *p <= '9') {
+            frac = frac + (double)(*p - '0') * scale;
+            scale = scale * 0.1;
+            any = 1;
+            p = p + 1;
+        }
+    }
+    if (any && (*p == 'e' || *p == 'E')) {
+        p = p + 1;
+        if (*p == '-') {
+            expsign = -1;
+            p = p + 1;
+        } else if (*p == '+') {
+            p = p + 1;
+        }
+        while (*p >= '0' && *p <= '9') {
+            exp = exp * 10 + (*p - '0');
+            p = p + 1;
+        }
+    }
+    if (end) *end = p;
+    v = v + frac;
+    exp = exp * expsign;
+    while (exp > 0) {
+        v = v * 10.0;
+        exp = exp - 1;
+    }
+    while (exp < 0) {
+        v = v * 0.1;
+        exp = exp + 1;
+    }
+    return v * (double)sign;
+}
+
+double atof(char *s) {
+    return strtod(s, 0);
+}
+
+static void __qsort_swap(char *a, char *b, unsigned long size) {
+    unsigned long i = 0;
+    while (i < size) {
+        char t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+        i = i + 1;
+    }
+}
+
+void qsort(void *base, unsigned long nmemb, unsigned long size, int (*cmp)(void *, void *)) {
+    char *arr = (char *)base;
+    unsigned long i;
+    unsigned long j;
+    if (nmemb < 2) return;
+    for (i = 1; i < nmemb; i = i + 1) {
+        j = i;
+        while (j > 0 && cmp(arr + (j - 1) * size, arr + j * size) > 0) {
+            __qsort_swap(arr + (j - 1) * size, arr + j * size, size);
+            j = j - 1;
+        }
+    }
+}
+
+void *bsearch(void *key, void *base, unsigned long nmemb, unsigned long size, int (*cmp)(void *, void *)) {
+    char *arr = (char *)base;
+    unsigned long lo = 0;
+    unsigned long hi = nmemb;
+    while (lo < hi) {
+        unsigned long mid = lo + (hi - lo) / 2;
+        int c = cmp(key, arr + mid * size);
+        if (c < 0) {
+            hi = mid;
+        } else if (c > 0) {
+            lo = mid + 1;
+        } else {
+            return arr + mid * size;
+        }
+    }
+    return (void *)0;
+}
+
+int abs(int v) {
+    if (v < 0) return -v;
+    return v;
+}
+
+long labs(long v) {
+    if (v < 0) return -v;
+    return v;
+}
+
+static unsigned long __rcc_rand_seed = 1;
+
+void srand(unsigned int seed) {
+    __rcc_rand_seed = seed;
+}
+
+int rand(void) {
+    __rcc_rand_seed = __rcc_rand_seed * 1103515245 + 12345;
+    return (int)((__rcc_rand_seed >> 16) & 0x7fff);
+}
+
+static void (*__rcc_atexit_fns[32])(void);
+static int __rcc_atexit_count;
+
+int atexit(void (*fn)(void)) {
+    if (__rcc_atexit_count < 32) {
+        __rcc_atexit_fns[__rcc_atexit_count] = fn;
+        __rcc_atexit_count = __rcc_atexit_count + 1;
+        return 0;
+    }
+    return -1;
+}
+
+void exit(int code) {
+    int i = __rcc_atexit_count - 1;
+    while (i >= 0) {
+        __rcc_atexit_fns[i]();
+        i = i - 1;
+    }
+    _exit(code);
+}
+
+char *getenv(char *name) {
+    char **e;
+    long nl;
+    if (!__rcc_environ) return (char *)0;
+    nl = __sl(name);
+    e = __rcc_environ;
+    while (*e) {
+        if (strncmp(*e, name, nl) == 0 && (*e)[nl] == '=') {
+            return *e + nl + 1;
+        }
+        e = e + 1;
+    }
+    return (char *)0;
+}
+
+int system(char *cmd) {
+    // fork/exec/wait is not implemented; return an explicit failure.
+    (void)cmd;
+    return -1;
+}
+
+void abort(void) {
+    _exit(131);
+}
+
+#ifdef __RCC_WIN__
+long __rcc_CreateFileA(char *name, long access, long share, long sa, long disp, long attr, long tmpl);
+int __rcc_CloseHandle(long h);
+int __rcc_WriteFile(long h, char *buf, long n, long *written, long ov);
+int __rcc_ReadFile(long h, char *buf, long n, long *got, long ov);
+long __rcc_GetStdHandle(long which);
+long __rcc_DeleteFileA(char *name);
+long __rcc_MoveFileA(char *old, char *newp);
+#else
+long __sys_open(char *path, int flags);
+long __sys_close(long fd);
+long __sys_write_fd(long fd, char *buf, long n);
+long __sys_read(long fd, char *buf, long n);
+long __sys_unlink(char *path);
+long __sys_rename(char *old, char *newp);
+#endif
+
+struct _RCC_FILE {
+    long fd;
+    int eof;
+};
+
+static struct _RCC_FILE __rcc_files[16];
+static int __rcc_file_next;
+
+static struct _RCC_FILE __rcc_file_stdin = {0, 0};
+static struct _RCC_FILE __rcc_file_stdout = {1, 0};
+static struct _RCC_FILE __rcc_file_stderr = {2, 0};
+FILE *stdin = &__rcc_file_stdin;
+FILE *stdout = &__rcc_file_stdout;
+FILE *stderr = &__rcc_file_stderr;
+
+/* open a file: m = 0 read-only / 1 write (truncate) / 2 append */
+static long __rcc_open(char *path, int m) {
+#ifdef __RCC_WIN__
+    long access = 0x80000000;
+    long disp = 3;
+    if (m != 0) access = 0xC0000000;
+    if (m == 1) disp = 2;
+    if (m == 2) disp = 4;
+    return __rcc_CreateFileA(path, access, 1, 0, disp, 128, 0);
+#else
+    if (m == 0) return __sys_open(path, 0);
+    if (m == 1) return __sys_open(path, 577);
+    return __sys_open(path, 1089);
+#endif
+}
+
+static long __rcc_write_fd(long fd, char *buf, long n) {
+#ifdef __RCC_WIN__
+    long done[2];
+    long h = fd;
+    if (h == 1) h = __rcc_GetStdHandle(-11);
+    if (h == 2) h = __rcc_GetStdHandle(-12);
+    if (!__rcc_WriteFile(h, buf, n, done, 0)) return -1;
+    return done[0];
+#else
+    return __sys_write_fd(fd, buf, n);
+#endif
+}
+
+int __rcc_vfprintf2(long fd, char *fmt) {
+    char buf[8192];
+    int n;
+    if (fd < 0) return -1;
+    n = __rcc_format2(buf, 8192, fmt);
+    if (n > 8191) n = 8191;
+    __rcc_write_fd(fd, buf, n);
+    return n;
+}
+
+// Divide-by-zero trap: write an English diagnostic to fd 2 then exit 131.
+// noreturn by contract; the scalar Div/Mod check in codegen.rs and the 128-bit
+// helpers both route here.
+void __rcc_divzero(void) {
+    __rcc_write_fd(2, "rcc: division by zero\n", 22);
+    _exit(131);
+}
+
+static long __rcc_read_fd(long fd, char *buf, long n) {
+#ifdef __RCC_WIN__
+    long got[2];
+    long h = fd;
+    if (h == 0) h = __rcc_GetStdHandle(-10);
+    if (!__rcc_ReadFile(h, buf, n, got, 0)) return -1;
+    return got[0];
+#else
+    return __sys_read(fd, buf, n);
+#endif
+}
+
+static long __rcc_close(long fd) {
+#ifdef __RCC_WIN__
+    return __rcc_CloseHandle(fd) ? 0 : -1;
+#else
+    return __sys_close(fd);
+#endif
+}
+
+FILE *fopen(char *path, char *mode) {
+    int m = 0;
+    char c = *mode;
+    if (c == 'w') m = 1;
+    if (c == 'a') m = 2;
+    if (__rcc_file_next >= 16) return (FILE *)0;
+    long fd = __rcc_open(path, m);
+    if (fd < 0) return (FILE *)0;
+    struct _RCC_FILE *f = &__rcc_files[__rcc_file_next];
+    __rcc_file_next = __rcc_file_next + 1;
+    f->fd = fd;
+    f->eof = 0;
+    return (FILE *)f;
+}
+
+int fclose(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f) return -1;
+    __rcc_close(f->fd);
+    f->fd = -1;
+    return 0;
+}
+
+unsigned long fwrite(void *p, unsigned long sz, unsigned long n, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    unsigned long total = sz * n;
+    long done = 0;
+    if (!f || f->fd < 0) return 0;
+    while (done < total) {
+        long w = __rcc_write_fd(f->fd, (char *)p + done, total - done);
+        if (w <= 0) break;
+        done += w;
+    }
+    return (unsigned long)(done / sz);
+}
+
+unsigned long fread(void *p, unsigned long sz, unsigned long n, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    unsigned long total = sz * n;
+    long done = 0;
+    if (!f || f->fd < 0) return 0;
+    while (done < total) {
+        long r = __rcc_read_fd(f->fd, (char *)p + done, total - done);
+        if (r <= 0) {
+            f->eof = 1;
+            break;
+        }
+        done += r;
+    }
+    return (unsigned long)(done / sz);
+}
+
+int fflush(FILE *fp) {
+    if (fp == fp) return 0;
+    return 0;
+}
+
+int feof(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f) return 1;
+    return f->eof;
+}
+
+int fgetc(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    char b[1];
+    long r;
+    if (!f) return -1;
+    r = __rcc_read_fd(f->fd, b, 1);
+    if (r <= 0) {
+        f->eof = 1;
+        return -1;
+    }
+    return (int)(unsigned char)b[0];
+}
+
+int getchar(void) {
+    return fgetc(stdin);
+}
+
+int fputc(int c, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    char b[1];
+    b[0] = (char)c;
+    if (!f) return -1;
+    __rcc_write_fd(f->fd, b, 1);
+    return c;
+}
+
+char *fgets(char *s, int n, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    long i = 0;
+    long r;
+    char b[1];
+    if (!f || n <= 0) return (char *)0;
+    while (i < (long)n - 1) {
+        r = __rcc_read_fd(f->fd, b, 1);
+        if (r <= 0) {
+            f->eof = 1;
+            break;
+        }
+        s[i] = b[0];
+        i = i + 1;
+        if (b[0] == '\n') break;
+    }
+    s[i] = 0;
+    return i == 0 ? (char *)0 : s;
+}
+
+int fputs(char *s, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    long n = __sl(s);
+    if (!f) return -1;
+    __rcc_write_fd(f->fd, s, n);
+    return 0;
+}
+
+int fseek(FILE *fp, long off, int whence) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f || f->fd < 0) return -1;
+#ifdef __RCC_X64__
+    return __sys_lseek(f->fd, off, whence) < 0 ? -1 : 0;
+#else
+    (void)off;
+    (void)whence;
+    return -1;
+#endif
+}
+
+long ftell(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f || f->fd < 0) return -1;
+#ifdef __RCC_X64__
+    return __sys_lseek(f->fd, 0, 1);
+#else
+    return -1;
+#endif
+}
+
+void rewind(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f) return;
+    fseek(fp, 0, 0);
+    f->eof = 0;
+}
+
+int setvbuf(FILE *fp, char *buf, int mode, unsigned long size) {
+    // rcc streams are unbuffered; any buffering request is accepted as no-op.
+    (void)fp;
+    (void)buf;
+    (void)mode;
+    (void)size;
+    return 0;
+}
+
+#ifndef __RCC_X64__
+// The variadic formatting shim only exists on x86-64; other backends return
+// an explicit failure instead of silently producing wrong output.
+int fprintf(FILE *fp, char *fmt) {
+    (void)fp;
+    (void)fmt;
+    return -1;
+}
+#endif
+
+int remove(char *path) {
+#ifdef __RCC_WIN__
+    return __rcc_DeleteFileA(path) ? 0 : -1;
+#else
+    long r = __sys_unlink(path);
+    return r < 0 ? -1 : 0;
+#endif
+}
+
+int rename(char *old, char *newp) {
+#ifdef __RCC_WIN__
+    return __rcc_MoveFileA(old, newp) ? 0 : -1;
+#else
+    long r = __sys_rename(old, newp);
+    return r < 0 ? -1 : 0;
+#endif
+}
+
+struct __rcc_scin {
+    int mode;
+    char *mem;
+    long mempos;
+    void *f;
+    char back;
+    int have_back;
+};
+
+static int __sc_ws(int c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static int __sc_getc(struct __rcc_scin *in) {
+    char b[1];
+    long fd;
+    long r;
+    if (in->have_back) {
+        in->have_back = 0;
+        return (int)(unsigned char)in->back;
+    }
+    if (in->mode == 1) {
+        char c = in->mem[in->mempos];
+        if (c == 0) return -1;
+        in->mempos = in->mempos + 1;
+        return (int)(unsigned char)c;
+    }
+    if (in->mode == 2) {
+        fd = ((struct _RCC_FILE *)in->f)->fd;
+    } else {
+        fd = 0;
+    }
+    r = __rcc_read_fd(fd, b, 1);
+    if (r <= 0) {
+        if (in->mode == 2) ((struct _RCC_FILE *)in->f)->eof = 1;
+        return -1;
+    }
+    return (int)(unsigned char)b[0];
+}
+
+static void __sc_ungetc(struct __rcc_scin *in, int c) {
+    if (c >= 0) {
+        in->back = (char)c;
+        in->have_back = 1;
+    }
+}
+
+static long __sc_arg(int i) {
+#ifdef __RCC_WIN64__
+    return __rcc_argp(i);
+#else
+    return __rcc_arg(i);
+#endif
+}
+
+static void __sc_unsupported(char conv) {
+    char msg[48];
+    long n = 0;
+    static const char pre[] = "rcc: unsupported scanf conversion '%";
+    static const char post[] = "'\n";
+    long k = 0;
+    while (pre[k]) { msg[n] = pre[k]; n = n + 1; k = k + 1; }
+    msg[n] = conv; n = n + 1;
+    k = 0;
+    while (post[k]) { msg[n] = post[k]; n = n + 1; k = k + 1; }
+    __rcc_write_fd(2, msg, n);
+}
+
+static int __sc_double_dig;
+static double __sc_double(struct __rcc_scin *in) {
+    int g;
+    int sign = 1;
+    double v = 0.0;
+    double frac = 0.0;
+    double scale = 0.1;
+    int exp = 0;
+    int expsign = 1;
+    int dig = 0;
+    g = __sc_getc(in);
+    while (g != -1 && __sc_ws(g)) g = __sc_getc(in);
+    if (g == '-') {
+        sign = -1;
+        g = __sc_getc(in);
+    } else if (g == '+') {
+        g = __sc_getc(in);
+    }
+    while (g >= '0' && g <= '9') {
+        v = v * 10.0 + (double)(g - '0');
+        dig = 1;
+        g = __sc_getc(in);
+    }
+    if (g == '.') {
+        g = __sc_getc(in);
+        while (g >= '0' && g <= '9') {
+            frac = frac + (double)(g - '0') * scale;
+            scale = scale * 0.1;
+            dig = 1;
+            g = __sc_getc(in);
+        }
+    }
+    if (g == 'e' || g == 'E') {
+        g = __sc_getc(in);
+        if (g == '-') {
+            expsign = -1;
+            g = __sc_getc(in);
+        } else if (g == '+') {
+            g = __sc_getc(in);
+        }
+        while (g >= '0' && g <= '9') {
+            exp = exp * 10 + (g - '0');
+            dig = 1;
+            g = __sc_getc(in);
+        }
+    }
+    if (g != -1) __sc_ungetc(in, g);
+    v = v + frac;
+    exp = exp * expsign;
+    while (exp > 0) {
+        v = v * 10.0;
+        exp = exp - 1;
+    }
+    while (exp < 0) {
+        v = v * 0.1;
+        exp = exp + 1;
+    }
+    __sc_double_dig = dig;
+    return v * (double)sign;
+}
+
+// Minimal scanf core: supports %d, %s, %c. Reads varargs through the
+// register/stack arrays filled by the per-backend scanf shims.
+int __rcc_vscan(char *fmt) {
+    struct __rcc_scin in;
+    int ai = 0;
+    int matched = 0;
+    int g;
+    in.mode = __rcc_scan_mode;
+    in.mem = __rcc_scan_src;
+    in.mempos = 0;
+    in.f = __rcc_scan_src;
+    in.have_back = 0;
+#ifdef __RCC_I386__
+    // i386 walks the stack arg area through a byte cursor; prime it from the
+    // saved stack slot (mirrors __rcc_format2). Without this it starts at NULL.
+    __rcci_p = (char *)__rcc_stk;
+#endif
+
+    while (*fmt) {
+        char c = *fmt;
+        if (c != 37) {
+            if (__sc_ws(c)) {
+                g = __sc_getc(&in);
+                while (g != -1 && __sc_ws(g)) g = __sc_getc(&in);
+                if (g != -1) __sc_ungetc(&in, g);
+            } else {
+                g = __sc_getc(&in);
+                if (g != c) {
+                    if (g != -1) __sc_ungetc(&in, g);
+                    break;
+                }
+            }
+            fmt = fmt + 1;
+            continue;
+        }
+        fmt = fmt + 1;
+        // skip an optional field width (digits), assignment suppression and
+        // any length modifier; the conversion specifier is the next plain letter.
+        while (*fmt == '*' || (*fmt >= '0' && *fmt <= '9')) { fmt = fmt + 1; }
+        while (*fmt == 'l' || *fmt == 'h' || *fmt == 'L' || *fmt == 'z' || *fmt == 'Z') {
+            fmt = fmt + 1;
+        }
+        {
+            char conv = *fmt;
+            long p;
+            if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+                int sign = 1;
+                unsigned long v = 0;
+                int dig = 0;
+                int base = 10;
+                if (conv == 'x' || conv == 'X') base = 16;
+                else if (conv == 'o') base = 8;
+                else if (conv == 'i') base = 0;
+                g = __sc_getc(&in);
+                while (g != -1 && __sc_ws(g)) g = __sc_getc(&in);
+                if (g == '-') { sign = -1; g = __sc_getc(&in); }
+                else if (g == '+') { g = __sc_getc(&in); }
+                if (base == 0) {
+                    base = 10;
+                    if (g == '0') {
+                        int n2 = __sc_getc(&in);
+                        if (n2 == 'x' || n2 == 'X') {
+                            base = 16;
+                            g = __sc_getc(&in);
+                        } else {
+                            base = 8;
+                            g = '0';
+                            if (n2 != -1) __sc_ungetc(&in, n2);
+                        }
+                    }
+                } else if (base == 16 && g == '0') {
+                    int n2 = __sc_getc(&in);
+                    if (n2 == 'x' || n2 == 'X') {
+                        g = __sc_getc(&in);
+                    } else if (n2 != -1) {
+                        __sc_ungetc(&in, n2);
+                    }
+                }
+                while (g != -1) {
+                    int d = -1;
+                    if (g >= '0' && g <= '9') d = g - '0';
+                    else if (g >= 'a' && g <= 'f') d = g - 'a' + 10;
+                    else if (g >= 'A' && g <= 'F') d = g - 'A' + 10;
+                    if (d < 0 || d >= base) break;
+                    v = v * (unsigned long)base + (unsigned long)d;
+                    g = __sc_getc(&in);
+                    dig = 1;
+                }
+                if (g != -1) __sc_ungetc(&in, g);
+                if (!dig) break;
+                p = __sc_arg(ai);
+                ai = ai + 1;
+                if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+                    unsigned int uv = (unsigned int)v;
+                    if (sign < 0) uv = 0 - uv;
+                    *(unsigned int *)p = uv;
+                } else {
+                    *(int *)p = (int)((long)v * sign);
+                }
+                matched = matched + 1;
+            } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+                double v = __sc_double(&in);
+                if (!__sc_double_dig) break;
+                p = __sc_arg(ai);
+                ai = ai + 1;
+                *(double *)p = v;
+                matched = matched + 1;
+            } else if (conv == 's') {
+                char *out;
+                long k = 0;
+                g = __sc_getc(&in);
+                while (g != -1 && __sc_ws(g)) g = __sc_getc(&in);
+                p = __sc_arg(ai);
+                ai = ai + 1;
+                out = (char *)p;
+                while (g != -1 && !__sc_ws(g)) {
+                    out[k] = (char)g;
+                    k = k + 1;
+                    g = __sc_getc(&in);
+                }
+                if (g != -1) __sc_ungetc(&in, g);
+                out[k] = 0;
+                matched = matched + 1;
+            } else if (conv == 'c') {
+                p = __sc_arg(ai);
+                ai = ai + 1;
+                g = __sc_getc(&in);
+                if (g == -1) break;
+                *(char *)p = (char)g;
+                matched = matched + 1;
+            } else {
+                __sc_unsupported(conv);
+                break;
+            }
+        }
+        fmt = fmt + 1;
+    }
+    return matched;
+}
+
+void perror(char *s) {
+    if (s && *s) {
+        long n = 0;
+        while (s[n]) n = n + 1;
+        __rcc_write_fd(2, s, n);
+        __rcc_write_fd(2, ": error\n", 8);
+    } else {
+        __rcc_write_fd(2, "error\n", 6);
+    }
+}
+"#;
+
+/// Compile and assemble the built-in runtime, returning object fragments
+pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<Object>, String> {
+    let mut out: Vec<Object> = Vec::new();
+
+    let crt = match abi {
+        Abi::SysV => assembler::assemble(CRT_SYSV).map_err(|e| format!("runtime crt0: {}", e))?,
+        Abi::Win64 => assembler::assemble(CRT_WIN).map_err(|e| format!("runtime crt0: {}", e))?,
+        Abi::A64 => a64::crt().map_err(|e| format!("runtime crt0 (a64): {}", e))?,
+        Abi::Darwin => {
+            let src = crt_macho_x64();
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0 (macho): {}", e))?
+        }
+        Abi::DarwinA64 => {
+            a64::crt_sys(&a64::SYS_DARWIN).map_err(|e| format!("runtime crt0 (macho a64): {}", e))?
+        }
+        Abi::I386 => crate::x86::crt().map_err(|e| format!("runtime crt0 (i386): {}", e))?,
+        Abi::Arm7 => crate::a32::crt().map_err(|e| format!("runtime crt0 (armv7): {}", e))?,
+        Abi::Win32 => crate::x86::crt_win32().map_err(|e| format!("runtime crt0 (win32): {}", e))?,
+    };
+    out.push(crt);
+
+    let mut pp = Preprocessor::new(include_dirs.to_vec());
+    // Only the x86-64 Unix backend saves xmm0..7 in crt, so %f really works
+    // there
+    if matches!(
+        abi,
+        Abi::SysV | Abi::Darwin | Abi::Win64 | Abi::A64 | Abi::DarwinA64
+            | Abi::I386 | Abi::Arm7 | Abi::Win32
+    ) {
+        pp.define("__RCC_FLOAT__", "1");
+    }
+    if matches!(abi, Abi::Win64 | Abi::Win32) {
+        pp.define("__RCC_WIN__", "1");
+    }
+    if abi == Abi::Win64 {
+        // Win64's unique position-number argument passing layout (integers/floats share register positions, one argument per stack slot)
+        pp.define("__RCC_WIN64__", "1");
+    }
+    if abi == Abi::SysV {
+        // x86-64 Linux backend: enables the time/clock syscall wrappers.
+        pp.define("__RCC_X64__", "1");
+    }
+    if matches!(abi, Abi::I386 | Abi::Win32) {
+        pp.define("__RCC_I386__", "1");
+    }
+    if matches!(abi, Abi::I386 | Abi::Arm7) {
+        pp.define("__RCC_ILP32__", "1");
+    }
+    let toks = pp
+        .preprocess_str(LIBC, "<rcc-runtime>")
+        .map_err(|e| format!("runtime libc (preprocess): {}", e))?;
+    let prog = Parser::new(toks, abi, false)
+        .parse_program()
+        .map_err(|e| format!("runtime libc (parse): {}", e))?;
+    let obj = if matches!(abi, Abi::I386 | Abi::Win32) {
+        crate::codegen_386::Codegen386::new()
+            .gen_program(&prog)
+            .map_err(|e| format!("codegen (i386): {}", e))?
+    } else if abi == Abi::Arm7 {
+        crate::codegen_arm::CodegenArm::new()
+            .gen_program(&prog)
+            .map_err(|e| format!("runtime libc (codegen armv7): {}", e))?
+    } else if abi == Abi::A64 || abi == Abi::DarwinA64 {
+        CodegenA64::new()
+            .gen_program(&prog)
+            .map_err(|e| format!("runtime libc (codegen a64): {}", e))?
+    } else {
+        let asm = Codegen::new(abi)
+            .gen_program(&prog)
+            .map_err(|e| format!("runtime libc (codegen): {}", e))?;
+        if verbose {
+            eprintln!("--- builtin libc asm ---\n{}", asm);
+        }
+        assembler::assemble(&asm).map_err(|e| format!("runtime libc (assemble): {}", e))?
+    };
+    out.push(obj);
+    Ok(out)
+}

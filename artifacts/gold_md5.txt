@@ -1,0 +1,11 @@
+# Golden record: a.c -> mona_lisa.png (1.4.6 final, fresh reproduce MATCH)
+# Re-run of the gold reference binary in this round regenerated the PNG:
+mona_lisa.png  49,348 bytes  md5 3c82f8660d32ea15986552e7e81427aa
+# Closure evidence: gold_a.c 11,997 B, md5 1d9e2f5fff34246b7a9590dd97290a1a;
+# product 49,348 B, md5 3c82f8660d32ea15986552e7e81427aa, verdict MATCH.
+# Retained byte-identical on the five targets:
+#   x86-64    3c82f8660d32ea15986552e7e81427aa
+#   i386      3c82f8660d32ea15986552e7e81427aa
+#   aarch64   3c82f8660d32ea15986552e7e81427aa
+#   win32     3c82f8660d32ea15986552e7e81427aa
+#   armv7     3c82f8660d32ea15986552e7e81427aa

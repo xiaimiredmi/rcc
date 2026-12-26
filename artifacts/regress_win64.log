@@ -1,0 +1,12 @@
+rcc 1.4.6 (build 2026-12-13) regression - win64 PE32+
+Runner: wine64 (/usr/lib/wine/wine64, WINEPREFIX=$HOME/.wineprefix; upstream full suite)
+Result: 49 passed, 0 failed, 3 skipped
+Skipped: t46_asm_bitops, t50_int128, t54_asm_membit.
+t51 color diagnostic: PASS
+t52 scanf/sscanf/fscanf family: PASS
+t53 remove/rename file-operation flow: PASS
+t55 struct layout (aligned/packed): MATCH
+Note: this round's sandbox rolled wine out of the image; the package-level
+win64 extraction probe therefore SKIPs (no wine), not FAILs. The 49/0/3 tally
+is the upstream six-target run in closure_evidence_146.json.
+(Per-case tally from closure_evidence_146.json; compiler not rerun this round.)

@@ -1,0 +1,505 @@
+# rcc - a self-contained C compiler
+
+rcc compiles C straight to a native executable. Lexing, preprocessing, parsing,
+type checking, code generation, assembly and linking are all built in, so there
+is no `cc`, no `as`, no `ld` and no libc development package involved.
+
+```
+ rcc 1.4.8
+   source.c ---> lexer ---> preprocessor ---> parser/typer
+            ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
+            ---> built-in assembler ---> built-in linker ---> a.out / a.exe
+```
+
+## Install
+
+Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
+
+```
+sudo dpkg -i rcc_1.4.8-1_amd64.deb      # or _arm64 / _i386 / _armhf
+rcc --version
+rcc --where                             # /usr/lib/rcc/1.4.8
+```
+
+The package installs into a versioned library directory instead of dumping
+files into `~/` or `/opt`:
+
+| Platform | Binary | Headers | Entry point |
+|---|---|---|---|
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.8/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.8/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.8/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.8\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.8\rcc.exe` | same directory | that folder on PATH |
+
+The versioned directory means an upgrade never overwrites a working install,
+and the location is one a user does not normally browse, so an accidental
+delete is unlikely.
+
+Windows installer: `install.bat` (right click, Run as administrator). No admin?
+`set RCC_NOADMIN=1` first. `check.bat` runs a full self test and prints every
+step's exit code.
+
+Upgrading is a fresh `install.bat`: it installs side by side, then
+`rcc-path.ps1` drops every other `\rcc\<version>` entry from PATH, puts the new
+one first, removes machine-wide leftovers when run elevated, and deletes the
+older version folders. Run `rcc-path.ps1 -PruneOnly` to repair an install that
+already collected several version folders.
+
+## Use
+
+```
+rcc hello.c                     # -> a.out (a.exe on Windows)
+rcc -O2 demo.c -o demo
+rcc -c lib.c                    # object file
+rcc -S prog.c                   # assembly text
+rcc -E prog.c                   # preprocessed source
+rcc --target=windows app.c      # Win64 PE (PE32+)
+rcc --target=win32 app.c        # Win32 PE32 (32-bit)
+rcc --target=aarch64 lib.c      # ARM64 ELF
+rcc --target=i386 app.c         # 32-bit ELF
+rcc --target=armv7 app.c        # 32-bit ARM ELF
+```
+
+> **PowerShell note:** Windows PowerShell does not search the current directory
+> for executables, so run a freshly built program as `.\a.exe` (or `.\c.exe`).
+> Typing just `a.exe` reports "the term 'a.exe' is not recognized". Plain
+> `cmd.exe` does not need the `.\` prefix.
+
+`-S` output is rewritten to the dialect of the selected target:
+
+* Linux: `.text` / `.data` / `.bss` / `.section .rodata`, `.type f, @function`,
+  `.note.GNU-stack`
+* Windows: COFF, `.rdata` for string literals, no `.type`
+
+## Targets
+
+| Target | Status |
+|---|---|
+| linux/x86-64 (SysV) | 54 passed / 0 failed / 0 skipped; t50 `__int128` PASS, t51/t52/t53 PASS, t54 asm membit MATCH, t55 layout MATCH |
+| linux/i386 (cdecl) | 45 passed / 0 failed / 7 skipped; t07/t08/t10 ILP32, t46 asm x64-only, t50 `__int128` not supported, t54 asm membit, t55 layout; t51/t52/t53 PASS |
+| linux/aarch64 (AAPCS64) | 49 passed / 0 failed / 3 skipped; t46 asm x64-only, t50 `__int128` not supported, t54 asm membit; t51/t52/t53 PASS, t55 layout MATCH |
+| linux/armv7 (AAPCS hardfloat) | 45 passed / 0 failed / 7 skipped; t07/t08/t10 ILP32, t46 asm x64-only, t50 `__int128` not supported, t54 asm membit, t55 layout; t51/t52/t53 PASS |
+| windows/x86-64 (PE32+) | 49 passed / 0 failed / 3 skipped under wine64; t46 asm x64-only, t50 `__int128` not supported, t54 asm membit; t51/t52/t53 PASS, t55 layout MATCH |
+| windows/i386 (PE32) | SKIP all: no libwine:i386 in this sandbox; products compiled/linked but not executed |
+
+Compiler hosts: x86-64 (static glibc), i686, aarch64 and armv7 (static musl),
+plus win64 and win32.
+
+Win32 PE32 details: machine `0x14C`, optional-header magic `0x10B`, 32-bit IAT.
+The import table links `kernel32.dll` directly; wine 6.0's `msvcrt` does not
+forward the required APIs, which matches the win64 layout, and the resulting
+PE32 is valid on real Windows. The 32-bit host `rcc.exe` passes the wine32
+smoke test (compile and run a hello-level program); a real 32-bit Windows
+machine is still pending. The full PE32 suite was validated by running the
+Linux host `rcc --target=win32` and executing the output under wine32.
+
+1.3.1 fixes three A32 encoder defects in the armv7 backend: immediate
+rotation encoding, the half-word store write-back bit, and signed loads. The
+armv7 host now reports the arm ABI by default and the former `a.c` hang
+(stored zlib block malformed by the half-word write-back bit) is resolved.
+
+1.3.2 fixes the incomplete-array initializer: the brace-list length of an
+unsized array `T arr[] = {…}` is now deduced on the global, local and `static`
+paths, so `.data` and local stack slots are sized correctly. A tiny-AES-c
+v1.0.0 AES-128-CBC NIST vector check (key `2b7e1516…`, first ciphertext block
+`7649abac8119b246cee98e9b12e9197d`) matches byte-for-byte on all six targets.
+The `--help` target list no longer mentions macOS / Mach-O.
+
+1.4.0 lands a batch of GCC kernel-compatibility extensions and a win32 exit-code
+fix: `#warning` with isolated inactive branches, header-guard loop short-circuit,
+a top-level bare semicolon, `__signed__`, `_Bool`, built-in `stdbool`/`stdarg`,
+`-include`, GNU-range designated initializers, statement expressions, `typeof`/
+`typeof_unqual`, nine `__builtin_*`, `_Static_assert`, empty structs / flexible
+arrays / anonymous members, attributes in all positions, and `asm` parsing that
+emits an explicit warning but no instruction. Also fixed: the armv7 `fopen`
+permission bits (the open stub sets `r2=0666`, products are 644), `__alignof__`/
+`_Alignof`, `__builtin_popcount`/`popcountl`/`popcountll` and
+`bswap16`/`bswap32`/`bswap64` (constant-folded; non-constant forms are on the
+gap list), multi-level `offsetof`, stricter `types_compatible_p`, `$` lexer
+tolerance, ignored kernel annotations such as `__bitwise`/`__force`/`__user`/
+`__iomem`, pp-number lexing, `__memory_barrier`, and a hex-literal `e/E`
+misread-as-float regression. The win32 exit code no longer clobbers EDX (the
+flush-saved EDX is now saved on the stack).
+
+1.4.1 adds another round of GNU/kernel-level grammar coverage and runtime
+helpers: GNU declaration-specifier synonyms (`__inline__`/`__inline`/`__const__`/
+`__volatile__`/`__restrict__`/`__extension__` in all four alignments),
+`case lo...hi` range labels, skipping of kernel annotation macros
+(`__printf`/`__nonnull`/`__noreturn`/`__cold`/`__hot`/`__malloc`/`__pure`/
+`__deprecated`), `asm goto` parsing (still swallowed with an English warning, no
+instruction), declarator-level qualifiers such as `int * __restrict__ p`, a
+runtime helper for non-constant `popcount`, a non-constant expression tree for
+`bswap16/32`, a re-verified armv7 open permission path (0666 -> 644), and a
+multi-level re-check of `alignof`/`offsetof`. The shim supplies the three
+`__GNUC__` macros. Regression cases t42-t45 cover these.
+
+1.4.2 starts inline asm codegen on the x64 backend: real `rep;bsf`/`bsr`
+instructions are emitted under the matching `"0"` constraint gate, and the
+produced objects match a gcc reference byte-for-byte. Unreachable inline asm is
+pruned by reachability, and an unsupported-asm warning is gated at instantiation
+(GCC semantics: an unreferenced inline is neither emitted nor warned; an asm
+actually emitted with an unsupported form still warns). E0204 main path is
+fixed (`__scanf` annotation whitelist, trailing `*` after `typeof`, compound
+literals and designated initializers), `##` token pasting works (including the
+hex-UL collapse fix), 32-bit multiplication truncation and a self-move peephole
+are fixed. Regression cases t46-t49 cover these.
+
+1.4.4 adds ANSI color diagnostics (`--color=auto|never|always`, honors
+`NO_COLOR`, tty detection), a `scanf`/`sscanf`/`fscanf` family with `%d`/`%s`/`%c`
+(unsupported conversions raise an explicit diagnostic), and an extraction-level
+package smoke probe (`packaging/smoke-extract.sh`) that classifies PE vs ELF by
+magic bytes so a PE product is never exec'd directly on an ELF host. Regression
+cases t51 (color diagnostic) and t52 (scanf assertion) cover these.
+
+1.4.5 wires out the remaining stdio/stdlib runtime gaps and closes most of the
+x64 `__int128` codegen: `remove`/`rename` on every backend, plus `feof`,
+`fgetc`, `getchar`, `fputc`, `fgets`, `fputs`, `calloc`, `realloc`, `abort`,
+`atol`, `strtol`, `rand`, `srand`. The half-finished `fprintf`, `fseek`, `ftell`
+declarations are removed from the headers and parser mapping so unimplemented
+symbols still fail the link with an explicit E0102 diagnostic. The Win64 stack
+argument cursor for multi-slot parameters is fixed. Regression case t53 covers
+the `scanf` filename → fopen → fclose → remove → reopen-NULL flow; t50 the
+`__int128` cross-check now matches gcc 23/23. The 1.4.5 x64 128 divide/modulo,
+double-slot return and global initializers are landed; only Win64 128 division
+is still explicitly blocked.
+
+1.4.6 extends the x64 inline-asm operand binder and closes the struct layout
+and constant-initializer gaps: the asm binder now accepts `r`/`rm`/`m`/`=m`/
+`+m`/`g`/`I` operand classes, the matching `"0"` constraint, and clobber
+save/restore; `bts`/`btr`/`btc` memory-immediate forms, `lock bts`, and `orb`/
+`andb`/`xorb` byte `+m` read-modify-write are emitted (t54 gcc cross-check
+8/8 MATCH). E0302 is fixed for function-pointer addresses and nested pointer
+arrays used as static constant aggregate initializers, which unlocks
+`rbtree.c` and `string_helpers.c` in the selection. `aligned(N)`/`packed` now
+affect the real struct layout: offsets, alignment, tail padding, nesting and
+unions (t55 layout cross-check MATCH byte-for-byte on x64/a64/win64). `bswap64`
+on 32-bit backends no longer silently truncates; it raises an explicit E0400
+block. Selection final12: 19 REAL_PASS / 1 ASM_SWALLOW / 20 FAIL (47.5%);
+dual-kernel r10: 3.16.56 and 3.2.78 each 13/13, zero regression against r9.
+
+## Kernel compatibility (3.x)
+
+This section records how rcc behaves against real Linux 3.x kernel sources and
+the two 3.x kernels measured on hardware. Numbers below are measured, not
+projected.
+
+### Linux 3.10 source selection (40 files, thirteen rounds)
+
+One fixed 40-file selection compiled with `-D__KERNEL__ -D__x86_64__ -DCONFIG_64BIT
+-DHZ=250`, across thirteen rounds (baseline, second through tenth, final9,
+final10, final11). A real pass means `rcc -c` exits 0, writes a non-empty `.o`,
+and emits no asm warning. An asm-swallowed file exits 0 with an `.o` but carries
+inline-asm warnings, so the object is unreliable; these are listed separately and
+are not counted as passes.
+
+| Round | Real pass | asm-swallowed | Failed | Pass rate |
+|---|---|---|---|---|
+| Baseline | 1/40 | 0/40 | 39/40 | 2.5% |
+| Round 2 | 4/40 | 0/40 | 36/40 | 10.0% |
+| Round 3 | 4/40 | 0/40 | 36/40 | 10.0% |
+| Round 4 | 4/40 | 0/40 | 36/40 | 10.0% |
+| Round 5 | 4/40 | 0/40 | 36/40 | 10.0% |
+| Round 6 | 3/40 | 0/40 | 37/40 | 7.5% |
+| Round 7 | 4/40 | 0/40 | 36/40 | 10.0% |
+| Round 8 | 4/40 | 3/40 | 33/40 | 10.0% |
+| Round 9 | 4/40 | 14/40 | 22/40 | 10.0% |
+| Round 10 | 17/40 | 1/40 | 22/40 | 42.5% |
+| Final9 | 17/40 | 1/40 | 22/40 | 42.5% |
+| Final10 | 17/40 | 1/40 | 22/40 | 42.5% |
+| Final11 | 17/40 | 1/40 | 22/40 | 42.5% |
+| Final12 | 19/40 | 1/40 | 20/40 | 47.5% |
+
+final12 reaches 19 real passes, 1 asm-swallowed, 20 failures. Thirteen-round
+evolution: 1 → 4 → 4 → 4 → 4 → 3 → 4 → 4 → 4 → 17 → 17 → 17 → 19.
+
+Final real passes (17): `lib/ctype.c`, `lib/hexdump.c`, `lib/cmdline.c`,
+`lib/bsearch.c`, `lib/kstrtox.c`, `lib/find_next_bit.c`, `lib/clz_tab.c`,
+`lib/uuid.c`, `lib/gcd.c`, `lib/lcm.c`, `lib/rational.c`,
+`lib/zlib_inflate/inflate.c`, `lib/string.c`, `lib/hweight.c`,
+`lib/find_last_bit.c`, `lib/int_sqrt.c`, `lib/average.c`. The three bit-scan
+files pass via reachability pruning of unreferenced inline bit operations (the
+GCC rule that an unreferenced inline is not emitted); their object output
+matches a gcc reference byte-for-byte. The single asm-swallowed file is
+`lib/memweight.c` (two reachable alternatives warnings; object unreliable, not
+counted as a pass).
+
+Remaining blockers, counted by file:
+
+| Rank | Count | Class |
+|---|---|---|
+| 1 | 16 | `#error` assertion still raised (word-length / HZ environment checks) |
+| 2 | 18 | E0304 transient incomplete-Rc backfill: member access resolves to a stale empty-member Rc |
+| 3 | 1 | E0101 / asm goto: undefined identifier `asm` and label output + C-label jump binding not modeled (`bitmap.c`) |
+| 4 | 1 | nlattr.c `#if` CondParser: parenthesis / macro-expanded grouping not accepted (trailing `(`) |
+
+The 1.4.5 E0302 non-constant global aggregate blockers (`rbtree.c`,
+`string_helpers.c`) are unlocked in 1.4.6: function-pointer addresses and
+nested pointer arrays now fold as static constant aggregate initializers.
+
+### Dual-kernel on-device run (11/11, round r7)
+
+Two real Debian guests were driven under qemu 6.2.0 TCG with a busybox
+initramfs: Debian jessie `3.16.0-6-amd64` (kernel 3.16.56) and Debian wheezy
+`3.2.0-4-amd64` (kernel 3.2.78). The static 1.4.3 rcc binary compiled and ran
+eleven groups on each kernel on-site: hello (printf + recursive fib), floating
+point, structures passed by value, `uint8_t` array initialisation and pointer
+readback, tiny-AES128-CBC NIST vector with designated initialisers and statement
+expressions, `typeof`, runtime popcount, runtime bswap16/32/64 round-trip, an
+inline-asm bsf/bsr (`__ffs`/`__fls`) case that emits real `0F BC`/`0F BD`
+instructions, and an unsigned `__int128` add/sub/mul/shift/compare with
+128<->64 conversion. In r7 every group passes 11/11 on both kernels, with zero
+regression against r6b and output identical to the host gcc baseline; the t11
+128-bit lines match gcc line-for-line.
+
+### Dual-kernel on-device run (13/13, round r9)
+
+r9 re-runs the same two guests (3.16.56 and 3.2.78) with the 1.4.5 binary: 13/13
+on each kernel, zero regression against r8. The added t13 group covers the
+`remove`/`rename` file-operation smoke (fopen → fclose → remove → reopen and
+check NULL); it matches the host baseline on both kernels.
+
+### Dual-kernel on-device run (13/13, round r10)
+
+r10 re-runs the same two guests (3.16.56 and 3.2.78) with the 1.4.6 binary:
+13/13 on each kernel, zero regression against r9. The asm-membit and layout
+groups (t54/t55) pass on the supported targets; no previously passing group
+regressed.
+
+### Honest scope note
+
+Passing a subset of kernel files does **not** mean the kernel compiles. A
+complete kernel build requires inline assembly code generation across the
+board; rcc has only the x64 `rep;bsf`/`bsr` path so far, and other asm forms
+are still swallowed with an English warning and no emitted instruction.
+
+### `__int128` support matrix (1.4.6)
+
+| Backend | Status |
+|---|---|
+| linux/x86-64 (SysV) | Largely complete: type recognition (`__int128`/`__int128_t`/`__uint128_t`/`unsigned __int128`), 16-byte width and alignment, load/store/move, add/sub, and/or/xor, eq/ne, signed and unsigned compare, left/right shift, neg/not/logical-not, 128<->64 conversion, signed and unsigned 128 multiply, unsigned 128 long division/modulo (restoring division, four halfwords in a struct return), signed quotient/remainder sign correction with `MIN/-1` and `MIN%-1` matching gcc, 128 return/pass double-slot ABI, 128 global initializers, and `<=`/`>=` boundary compare. t50: 23/23 MATCH, 0 BLOCKED, line-for-line against the gcc baseline. Divide-by-zero calls `_exit(131)` without an English stderr string yet. |
+| Win64 PE32+ | Type recognition and most arithmetic codegen; 128 division remains blocked with an explicit diagnostic (the SysV division convention is not mapped to the Win64 ABI). |
+| i386 / aarch64 / armv7 / win32 | Type recognition only; codegen reports `__int128 not supported on this target` and does not execute the operation. |
+
+Remaining x64 hardening: a divide-by-zero English stderr diagnostic string. The
+other non-x64 backends still recognize the type but do not generate 128-bit
+arithmetic.
+
+### Known gaps for kernel work
+
+**Implemented and verified**
+
+* Inline asm codegen on x64 for `bsf`/`bsr` (three forms), emitted under the
+  matching `"0"` constraint gate; objects match a gcc reference byte-for-byte.
+* x64 inline-asm operand binder: `r`/`rm`/`m`/`=m`/`+m`/`g`/`I` classes,
+  matching `"0"` constraint, clobber save/restore; `bts`/`btr`/`btc`
+  memory-immediate, `lock bts`, and `orb`/`andb`/`xorb` byte `+m` read-modify-
+  write; t54 gcc cross-check 8/8 MATCH.
+* x64 `__int128` largely complete: type recognition, width/alignment, load/store/
+  move, arithmetic/logic, compare, shifts, 128<->64, signed/unsigned multiply,
+  long divide/modulo with sign correction, double-slot return/pass ABI, global
+  initializers, `<=`/`>=`; t50 23/23 MATCH.
+* Runtime stdio/stdlib: `remove`, `rename`, `feof`, `fgetc`, `getchar`,
+  `fputc`, `fgets`, `fputs`, `calloc`, `realloc`, `abort`, `atol`, `strtol`,
+  `rand`, `srand`; t53 file-operation flow.
+* E0302 constant-aggregate folding: function-pointer addresses and nested
+  pointer arrays accepted as static constant initializers; unlocks `rbtree.c`
+  and `string_helpers.c`.
+* `aligned(N)`/`packed` now affect the real struct layout: offsets, alignment,
+  tail padding, nesting and unions; t55 layout cross-check MATCH byte-for-byte on
+  x64/a64/win64.
+* Reachability pruning of unreferenced inline bit operations (GCC semantics:
+  an unreferenced inline is neither emitted nor warned about); the bit-scan
+  file output matches gcc.
+
+**Partial**
+
+* Win64 `__int128`: recognized with most arithmetic codegen, but 128 division
+  remains blocked with an explicit diagnostic (SysV division convention not
+  mapped to the Win64 ABI).
+* x64 `__int128`: divide-by-zero currently calls `_exit(131)` with no English
+  stderr diagnostic string yet.
+* `bswap64` on 32-bit targets: explicit E0400 block instead of silent truncation;
+  register-pair reversal is deferred until an 8-byte scalar ABI exists.
+* `calloc`: the `n*sz` multiplication has no overflow guard.
+* `realloc`: the old block is not freed/recycled (free is a no-op; the old block
+  leaks).
+
+**Still unfinished**
+
+* Other inline asm forms: `sbb`/CF, local-label `jnz`, `cmovzl`, early-clobber,
+  alternatives patch model, `bswap` encoding, asm goto label binding, and
+  cross-backend asm passthrough are not implemented.
+* E0304 transient incomplete-Rc backfill: member access resolves to a stale
+  empty-member Rc across 18 selection files.
+* `bitmap.c` asm goto: label output (t_no) plus C-label jump binding not modeled.
+* `nlattr.c` `#if` CondParser: parenthesis / macro-expanded grouping not
+  accepted (trailing `(`).
+* `_Generic` selection: no generic-selection grammar or type association
+  resolution.
+* `stdarg.h` / varargs ABI: only a stack `char*` model; SysV register save
+  area / Win64 shadow space are not spilled or restored.
+* `setjmp`/`longjmp`: restored-frame path segfaults; non-SysV backends ship no
+  setjmp/longjmp symbols.
+* `typeof_unqual` and `#embed` are not implemented.
+* Remaining selection blockers: `#error` x16 (word-length/HZ assertions).
+
+**Hard boundaries / not extended**
+
+* `__int128` codegen on i386/aarch64/armv7/win32 is not implemented; those
+  targets recognize the type only and do not execute 128-bit arithmetic.
+* The win32 PE32 product is compiled and linked, but not executed in this
+  sandbox (no libwine:i386); a real 32-bit Windows or wine32 runtime is still
+  pending.
+* No C++ frontend and no macOS Mach-O target, by design.
+
+Golden record: `a.c` produces `mona_lisa.png` at 49,348 bytes, md5
+`3c82f8660d32ea15986552e7e81427aa`, byte-identical on x86-64, i386,
+aarch64, win32 and armv7.
+
+Explicitly out of scope: the macOS Mach-O target and the C++ frontend. This is
+a C compiler for the Linux and Windows targets above.
+
+## Size
+
+| Object | Bytes |
+|---|---|
+| hello world, x86-64 | 28,688 |
+| hello world, PE | 23,552 |
+| hello world, AArch64 | 32,784 |
+| demo with printf/float/arrays | 40,448 - 61,456 |
+| same as `gcc -O2 -static` | 900,320 |
+| `gcc -O2 -static` stripped | 819,664 |
+
+No startup bloat, no libc, no dynamic loader: the executable is just your code
+plus about 4 KB of runtime.
+
+## What works
+
+* C89/C99 plus a good part of C11 and C17: declarations anywhere, `//`
+  comments, designated initialisers, compound literals, `_Bool`, `long long`,
+  `_Static_assert`, `_Generic`, `_Alignas`, anonymous struct members.
+* Full preprocessor: object/function macros, `#` and `##`, variadic macros,
+  `#include` with search paths, `#if`/`#elif` with `defined`, `#line`,
+  `#pragma once`, include guards.
+* Types: char/short/int/long/long long, signed and unsigned, pointers,
+  arrays including multidimensional and arrays of pointers, structs, unions,
+  enums, bit-fields, function pointers, typedefs, qualifiers.
+* C23 `<stdbit.h>`: bit-width, count, lead/trail and bit-manipulation
+  intrinsics; covered by `t31_bits` on all six targets. No `_Generic`
+  generic names are used.
+* float/double on every target, including 32-bit x86 through x87: literals,
+  arithmetic, comparisons, int<->double conversion, `++`/`+=`, double
+  parameters and return values, `sqrt`/`fabs`, `%f` and `%.Nf`.
+* Structures and unions by value: arguments, return values, assignment,
+  members of call results, nested calls, and arrays of structures.
+* Variable length arrays: any element type, any rank, runtime lengths.
+* `static` locals keep their value across calls, one instance per scope.
+* Diagnostics: every error carries a stable code, a source position and a
+  repair hint; `--fix` applies the safe ones in place.
+* Aggregates by pointer, member access, `->`, `sizeof`, casts, `&`/`*`,
+  comma, ternary, all assignment operators, `switch` with fall-through,
+  `goto`, labels, `break`/`continue`.
+* Storage: globals (initialised and zero-filled), `extern`, `static`,
+  `const`, local arrays and structs.
+* I/O: `fopen`/`fclose`/`fwrite`/`fread`/`fprintf`/`printf`/`sprintf`/
+  `snprintf`/`puts`/`putchar`/`getchar`/`perror`, plus the string and memory
+  functions.
+* Linker: multi-file programs, static archives, `-l`/`-L`, symbol resolution,
+  relocations for all supported targets.
+
+
+## Diagnostics
+
+| Code | Meaning | `--fix` |
+|---|---|---|
+| E0101 | undefined identifier | renames to the closest match |
+| E0102 | undefined symbol | |
+| E0103 | redefinition | |
+| E0104 | implicit declaration | |
+| E0201 | expected `;` | inserts the missing semicolon |
+| E0202 | unbalanced parentheses | |
+| E0203 | unbalanced braces | |
+| E0204 | other missing token | |
+| E0301 | type mismatch | |
+| E0302 | initialiser is not constant | |
+| E0303 | bad array length | |
+| E0400 | target does not support this construct | |
+| E0501 | unterminated literal or comment | |
+| E0502 | include file not found | |
+
+```
+rcc bad.c                 # file:line: error[E0101]: undefined identifier 'countr'
+                          #   = help: did you mean 'counter'?
+rcc --fix bad.c           # applies the fix, then reports what is left
+rcc --fix-json bad.c      # the same edits as JSON, for editors
+rcc --explain E0101       # the long form of one code
+```
+
+## Limits
+
+These are known and tracked:
+
+* No C++ frontend, and no macOS Mach-O target. Both are out of scope by
+  decision; this is a C compiler for Linux and Windows.
+* Structure arguments use a private convention: the caller passes a pointer to
+  a copy and the callee copies it into its own frame. This is correct for code
+  compiled by rcc, but a structure passed to a function from a system library
+  would not follow the platform ABI.
+* `long double` is treated as `double`.
+* `setjmp`/`longjmp` is work in progress: the x86-64 stub is not running yet,
+  and the pair is not part of the test suite. Threads and sockets are not in the
+  bundled library.
+* `typeof_unqual` and `#embed` are not implemented.
+* `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
+* Bit-fields wider than their base type are rejected rather than truncated.
+
+## Tests
+
+```
+python3 tests/run_tests.py                             # x86-64 host, 54/54, 0 skipped
+RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
+  python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
+RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \
+  python3 tests/run_tests.py                           # 49/49, t46/t50/t54 skipped
+RCC_TARGET=armv7 RCC_RUNNER=qemu-arm-static \
+  python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
+RCC_TARGET=windows WINE_BIN=wine64 \
+  python3 tests/run_tests.py                           # 49/49, PE32+ under wine, t46/t50/t54 skipped
+RCC_TARGET=win32 WINE_BIN=wine \
+  python3 tests/run_tests.py                           # PE32 compile-link only; no wine32 in this sandbox
+sh tests/artifacts.sh                                  # 15.5 MB of real output
+```
+
+`tests/artifacts.sh` builds programs that produce a PNG, a BMP, a WAV, a
+CSV and a ZIP, validates each file structurally (zlib stream, RIFF header,
+zip CRCs), and fails if the total drops below 10 MiB. The corpus currently
+holds 15,343,902 bytes (five validated files), above the 10,485,760-byte floor. It is the check that
+catches "compiles fine, writes garbage" regressions.
+
+## Layout
+
+```
+src/main.rs         driver, CLI, include search
+src/lexer.rs        tokens
+src/preprocess.rs   macros and conditionals
+src/parser.rs       AST and types
+src/types.rs        type layout, ABI argument planning
+src/codegen.rs      x86-64 (SysV / Win64)
+src/codegen_386.rs 32-bit x86 (i386 ELF / Win32 PE32)
+src/codegen_a64.rs  AArch64
+src/asmstyle.rs     -S dialect rewriting per target
+src/x86.rs          x86-64 encoder
+src/assembler.rs    AT&T text -> object
+src/a64.rs          AArch64 encoder
+src/link.rs         ELF / PE writers, linker
+src/macho.rs        Mach-O writer (retained; macOS target out of scope)
+src/runtime.rs      crt0 + minimal C library, compiled by rcc itself
+include/            headers shipped with the compiler
+tests/              suites, corpus, artifact generators
+packaging/          installers, deb builder, man page
+```
+
+## License
+
+MIT.

@@ -1,0 +1,34 @@
+rcc in Termux (Android) - quick guide
+=====================================
+
+1. Install
+     tar xzf rcc-termux.tar.gz && cd rcc-termux
+     sh install-termux.sh
+   binary : $PREFIX/lib/rcc/1.4.8/rcc
+   entry  : $PREFIX/bin/rcc
+
+   The archive carries four static binaries and the installer picks one:
+     aarch64 -> rcc-aarch64    (nearly every phone)
+     armv7l  -> rcc-armv7      (old 32-bit only devices)
+     x86_64  -> rcc-x86_64     (emulators, Chromebooks)
+     i686    -> rcc-i686
+   Override with:  RCC_ARCH=aarch64 sh install-termux.sh
+
+2. Verify
+     rcc --version
+     rcc --where
+
+3. Cross target from a phone
+     rcc --target=aarch64 hello.c -o hello-arm64
+     ./hello-arm64                       # native on a 64-bit phone
+     rcc --target=windows app.c          # Windows exe, copy it to a PC
+
+4. Notes
+   - output for x86-64 cannot run on ARM; use qemu-user if you must test it:
+       pkg install qemu-user-x86-64
+       qemu-x86_64 ./a.out
+   - the armv7 host can emit i386/aarch64/x86-64 and Windows code;
+     there is no separate ARM32 cross target.
+
+5. Uninstall
+     rm -rf $PREFIX/lib/rcc/1.4.8 $PREFIX/bin/rcc

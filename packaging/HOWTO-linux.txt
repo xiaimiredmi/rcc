@@ -1,0 +1,38 @@
+rcc on Linux - quick guide
+==========================
+
+1. Install (pick one)
+
+   a) deb package, Debian/Ubuntu/Kylin/Deepin/Raspberry Pi OS
+        sudo dpkg -i rcc_1.4.8-1_amd64.deb      # _arm64 _i386 _armhf
+      binary : /usr/lib/rcc/1.4.8/rcc
+      include: /usr/lib/rcc/1.4.8/include
+      entry  : /usr/bin/rcc (symlink)
+      no dependencies, the binary is fully static.
+
+   b) installer script, any distribution
+        tar xzf rcc-linux.tar.gz && cd rcc-linux
+        sh install.sh
+      root  -> /usr/lib/rcc/1.4.8   + /usr/bin/rcc
+      user  -> ~/.local/lib/rcc/1.4.8 + ~/.local/bin/rcc
+      RCC_HOME=/your/dir sh install.sh   to force a directory.
+
+   c) no install at all
+        chmod +x rcc && ./rcc hello.c -o hello && ./hello
+      headers are found next to the binary.
+
+2. Verify
+   rcc --version
+   cd examples && ../rcc hello.c -o /tmp/hello && /tmp/hello
+
+3. Targets
+   rcc --target=i386    32-bit ELF
+   rcc --target=aarch64 ARM64 ELF
+   rcc --target=armv7   32-bit ARM ELF
+   rcc --target=windows Windows PE32+ (Win64)
+   rcc --target=win32   Windows PE32 (32-bit)
+   rcc -S file.c        assembly, dialect follows --target
+
+4. Uninstall
+   sudo dpkg -r rcc
+   or: rm -rf /usr/lib/rcc/1.4.8 /usr/bin/rcc

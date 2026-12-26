@@ -1,0 +1,65 @@
+rcc on Windows - quick guide
+============================
+
+1. Install
+   1) right click install.bat  ->  Run as administrator
+      everything goes to:  C:\ProgramData\rcc\1.4.8\
+      (a hidden system folder, so it will not be deleted by accident)
+   2) no admin rights?  open cmd and run:
+         set RCC_NOADMIN=1
+         install.bat
+      then it goes to:  %LOCALAPPDATA%\rcc\1.4.8\
+
+   The installer adds that folder to your user PATH, removes older rcc
+   versions from PATH, and runs a self test.
+   Open a NEW cmd window afterwards, then:  where rcc
+
+2. Use
+   rcc hello.c                 -> hello.exe?  no, a.exe
+   rcc hello.c -o hello.exe
+   rcc -O2 app.c -o app.exe
+   rcc --target=windows app.c      # Win64 PE
+   rcc --target=win32 app.c        # Win32 PE32
+
+3. Check that it really works
+   check.bat
+   It prints: where the compiler is, --version, compile hello, run hello,
+   compile a.c, run a.exe, and the exit code of every step.
+   Send that window if something fails.
+
+4. Version
+   rcc --version      prints version, build id and the default target
+   rcc --where        prints the install directory
+
+5. If rcc is not found, or the wrong version runs
+   The PATH edit needs a new shell. Close cmd, open cmd again.
+   Or call it directly:  C:\ProgramData\rcc\1.4.8\rcc.exe
+
+   In PowerShell the current directory is not searched, so run a freshly
+   built program as .\a.exe (or .\c.exe); typing just a.exe is reported as
+   "not recognized". cmd.exe does not need the .\ prefix.
+
+   If "where rcc" lists more than one path, or lists an older version, run
+   this once (no admin needed for the user half):
+         powershell -ExecutionPolicy Bypass -File rcc-path.ps1 -InstallDir "C:\ProgramData\rcc\1.4.8"
+   It deletes every other rcc version folder from PATH, puts this one first,
+   and removes left-over version folders. Add -KeepOld to keep the folders.
+   A machine-wide entry can only be removed from an elevated shell; the script
+   tells you when it finds one.
+
+6. Upgrade
+   Run the new install.bat. It installs side by side into its own version
+   folder, then rcc-path.ps1 removes the old version from PATH and deletes the
+   old folder, so exactly one rcc stays reachable.
+
+7. Uninstall
+   delete C:\ProgramData\rcc and remove any remaining rcc entry from PATH.
+
+8. Known limits (1.4.8)
+   - C only, there is no C++ frontend.
+   - struct arguments use rcc's own convention, not the platform ABI, so a
+     struct built by rcc cannot be handed to a system library function.
+   - long double is accepted but stored as double.
+   - setjmp/longjmp is work in progress; no threads, no sockets.
+   - /usr/bin style targets are static: no dynamic linking.
+   - printf %f is exact up to 1e22, larger magnitudes saturate.
