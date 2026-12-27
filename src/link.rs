@@ -1465,3 +1465,417 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
     Ok(())
 }
+
+// ===================== dynamic ELF64 (x86-64 System V) =====================
+// Default executable on the Linux SysV target: everything the objects do not
+// define is imported from the system C library through a PLT, so the binary
+// carries no libc body of its own. `-static` selects the self-contained path.
+//
+// The loading side follows what the reference toolchain emits: PT_INTERP plus a
+// PT_DYNAMIC section holding a GNU hash table (the SysV hash is not accepted by
+// current glibc), a dynamic symbol table, one JUMP_SLOT relocation per import and
+// a resolver stub. The bloom filter is filled with ones, which never filters out a
+// lookup, so the table stays correct without duplicating x86-64 hash quirks.
+
+fn dyn_gnu_hash(name: &str) -> u32 {
+    let mut h: u32 = 5381;
+    for b in name.as_bytes() {
+        h = h.wrapping_mul(33).wrapping_add(*b as u32);
+    }
+    h
+}
+
+pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
+    let base: u64 = 0x400000;
+    let phnum: u64 = 5;
+    let hdr_size: u64 = 64 + 56 * phnum;
+    let interp: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+
+    // imports: every referenced symbol the objects do not define
+    let mut names: Vec<String> = Vec::new();
+    let mut found: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, sym, _, _) in m.fixups.iter() {
+        if m.sym(sym).is_some() || found.contains_key(sym) {
+            continue;
+        }
+        found.insert(sym.clone(), names.len());
+        names.push(sym.clone());
+    }
+    if !found.contains_key("__libc_start_main") {
+        found.insert("__libc_start_main".to_string(), names.len());
+        names.push("__libc_start_main".to_string());
+    }
+    let n = names.len();
+
+    let (msec, moff) = m
+        .sym(entry)
+        .ok_or_else(|| format!("entry symbol '{}' not defined", entry))?;
+    if msec != SEC_TEXT {
+        return Err(format!("entry symbol '{}' is not code", entry));
+    }
+
+    // Bucket order: the GNU hash chain requires all symbols of a bucket to be
+    // adjacent, so the dynamic symbol order is the sorted order and the PLT slot
+    // of a name is its position here.
+    let hashes: Vec<u32> = names.iter().map(|s| dyn_gnu_hash(s)).collect();
+    let nbucket: u32 = (n as u32).max(1);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| {
+        let ka = (hashes[*a] % nbucket, hashes[*a], names[*a].as_str());
+        let kb = (hashes[*b] % nbucket, hashes[*b], names[*b].as_str());
+        ka.cmp(&kb)
+    });
+    let mut slot = vec![0usize; n];
+    for (pos, orig) in order.iter().enumerate() {
+        slot[*orig] = pos;
+    }
+    let seq: Vec<String> = order.iter().map(|i| names[*i].clone()).collect();
+
+    // string and dynamic symbol tables (in bucket order)
+    let mut dynstr: Vec<u8> = vec![0];
+    let mut name_off: Vec<u32> = Vec::with_capacity(n);
+    for nm in seq.iter() {
+        name_off.push(dynstr.len() as u32);
+        dynstr.extend_from_slice(nm.as_bytes());
+        dynstr.push(0);
+    }
+    let soname_off = dynstr.len() as u64;
+    dynstr.extend_from_slice(b"rcc.out\0");
+    let libc_name_off = dynstr.len() as u64;
+    dynstr.extend_from_slice(b"libc.so.6\0");
+    let libm_name_off = dynstr.len() as u64;
+    dynstr.extend_from_slice(b"libm.so.6\0");
+
+    let mut dynsym: Vec<u8> = vec![0u8; 24];
+    for i in 0..n {
+        dynsym.extend_from_slice(&name_off[i].to_le_bytes());
+        dynsym.push(0x12); // st_info: global function
+        dynsym.push(0);
+        dynsym.extend_from_slice(&0u16.to_le_bytes());
+        dynsym.extend_from_slice(&0u64.to_le_bytes());
+        dynsym.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    let nn = n as u64;
+    let start_off = align_up(m.text.len() as u64, 16);
+    let plt_off = align_up(start_off + 33, 16);
+    let plt_size = 16 * (nn + 1);
+    let text_len = plt_off + plt_size;
+    let text_va = base + align_up(hdr_size, 0x1000);
+    let rodata_va = text_va + text_len;
+
+    let dynstr_off = align_up(m.rodata.len() as u64, 8);
+    let dynsym_off = align_up(dynstr_off + dynstr.len() as u64, 8);
+    let rela_off = dynsym_off + 24 * (nn + 1);
+    let ghash_off = align_up(rela_off + 24 * nn, 8);
+    // nbuckets, symoffset, bloom_size, bloom_shift, bloom[1], buckets[n], chains[n]
+    let ghash_len = 16 + 8 + 4 * nn + 4 * nn;
+    let rodata_len = ghash_off + ghash_len;
+
+    let data_va = align_up(rodata_va + rodata_len, 0x1000);
+    let dyn_entries: u64 = 16; // dynpairs below plus the trailing DT_NULL
+    let dyn_bytes = 16 * dyn_entries;
+    let dyn_off = align_up(m.data.len() as u64, 8);
+    let got_off = dyn_off + dyn_bytes;
+    let data_len = got_off + 8 * (3 + nn);
+    let bss_va = data_va + data_len;
+    let got_va = data_va + got_off;
+    let dynamic_va = data_va + dyn_off;
+    let plt_va = text_va + plt_off;
+    let entry_va = text_va + start_off;
+    let main_va = text_va + moff;
+
+    let stub_va = |name: &str| -> Option<u64> {
+        found
+            .get(name)
+            .map(|orig| plt_va + 16 * (slot[*orig] as u64 + 1))
+    };
+    let vaddr = |sec: u8, off: u64| -> u64 {
+        match sec {
+            SEC_TEXT => text_va + off,
+            SEC_RODATA => rodata_va + off,
+            SEC_DATA => data_va + off,
+            _ => bss_va + off,
+        }
+    };
+
+    let mut text = m.text.clone();
+    let mut rodata = m.rodata.clone();
+    let mut data = m.data.clone();
+
+    for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        let s_addr = match m.sym(sym) {
+            Some((ssec, soff)) => vaddr(ssec, soff),
+            None => stub_va(sym).ok_or_else(|| format!("undefined symbol '{}'", sym))?,
+        } as i64;
+        let p_addr = vaddr(*sec, *off) as i64;
+        let o = *off as usize;
+        let buf: &mut Vec<u8> = match *sec {
+            SEC_TEXT => &mut text,
+            SEC_RODATA => &mut rodata,
+            SEC_DATA => &mut data,
+            _ => return Err("relocation in bss".to_string()),
+        };
+        let room = |b: &Vec<u8>, need: usize| -> bool { o + need <= b.len() };
+        match kind {
+            FixKind::Abs64 => {
+                if !room(buf, 8) {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 8].copy_from_slice(&((s_addr + addend) as u64).to_le_bytes());
+            }
+            FixKind::Abs32 => {
+                if !room(buf, 4) {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&((s_addr + addend) as i32).to_le_bytes());
+            }
+            FixKind::Pc32 | FixKind::Plt32 => {
+                let v = s_addr + addend - (p_addr + 4);
+                if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                    return Err(format!("relocation overflow for '{}'", sym));
+                }
+                if !room(buf, 4) {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(v as i32).to_le_bytes());
+            }
+            _ => return Err(format!("relocation kind not valid for x86-64: '{}'", sym)),
+        }
+    }
+
+    // generated entry stub: hand argc/argv to __libc_start_main, then halt
+    while (text.len() as u64) < start_off {
+        text.push(0);
+    }
+    let libc_stub =
+        stub_va("__libc_start_main").ok_or_else(|| "missing __libc_start_main".to_string())?;
+    let mut start: Vec<u8> = vec![
+        0x31, 0xED, // xor %ebp,%ebp
+        0x49, 0x89, 0xD1, // mov %rdx,%r9
+        0x5E, // pop %rsi
+        0x48, 0x89, 0xE2, // mov %rsp,%rdx
+        0x48, 0x83, 0xE4, 0xF0, // and $-16,%rsp
+        0x50, // push %rax
+        0x54, // push %rsp
+        0x45, 0x31, 0xC0, // xor %r8d,%r8d
+        0x31, 0xC9, // xor %ecx,%ecx
+        0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea main(%rip),%rdi
+        0xE8, 0, 0, 0, 0, // call __libc_start_main@plt
+        0xF4, // hlt
+    ];
+    let lea_rel = main_va as i64 - (entry_va as i64 + 27);
+    start[23..27].copy_from_slice(&(lea_rel as i32).to_le_bytes());
+    let call_rel = libc_stub as i64 - (entry_va as i64 + 32);
+    start[28..32].copy_from_slice(&(call_rel as i32).to_le_bytes());
+    text.extend_from_slice(&start);
+
+    // .plt: resolver entry plus one stub per import
+    while (text.len() as u64) < plt_off {
+        text.push(0);
+    }
+    text.push(0xFF);
+    text.push(0x35);
+    text.extend_from_slice(&(((got_va + 8) as i64 - (plt_va as i64 + 6)) as i32).to_le_bytes());
+    text.push(0xFF);
+    text.push(0x25);
+    text.extend_from_slice(&(((got_va + 16) as i64 - (plt_va as i64 + 12)) as i32).to_le_bytes());
+    text.extend_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+    for i in 0..nn {
+        let sv = plt_va + 16 * (i + 1);
+        let g = got_va + 24 + 8 * i;
+        text.push(0xFF);
+        text.push(0x25);
+        text.extend_from_slice(&((g as i64 - (sv as i64 + 6)) as i32).to_le_bytes());
+        text.push(0x68);
+        text.extend_from_slice(&(i as u32).to_le_bytes());
+        text.push(0xE9);
+        text.extend_from_slice(&((plt_va as i64 - (sv as i64 + 16)) as i32).to_le_bytes());
+    }
+
+    // .rela.plt: one jump slot per import, symbol index = slot + 1
+    let mut rela: Vec<u8> = Vec::new();
+    for i in 0..nn {
+        rela.extend_from_slice(&(got_va + 24 + 8 * i).to_le_bytes());
+        let info: u64 = ((i + 1) << 32) | 7;
+        rela.extend_from_slice(&info.to_le_bytes());
+        rela.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    // GNU hash table: a single all-ones bloom word, buckets, then chains
+    let mut ghash: Vec<u8> = Vec::new();
+    ghash.extend_from_slice(&nbucket.to_le_bytes()); // nbuckets
+    ghash.extend_from_slice(&1u32.to_le_bytes()); // symoffset
+    ghash.extend_from_slice(&1u32.to_le_bytes()); // bloom_size
+    ghash.extend_from_slice(&6u32.to_le_bytes()); // bloom_shift
+    ghash.extend_from_slice(&u64::MAX.to_le_bytes()); // bloom word
+    let mut buckets = vec![0u32; nbucket as usize];
+    for pos in 0..n {
+        let h = (hashes[order[pos]] % nbucket) as usize;
+        if buckets[h] == 0 {
+            buckets[h] = pos as u32 + 1;
+        }
+    }
+    for b in buckets.iter() {
+        ghash.extend_from_slice(&b.to_le_bytes());
+    }
+    for pos in 0..n {
+        let cur = (hashes[order[pos]] % nbucket) as usize;
+        let sym_idx = pos as u32 + 1;
+        let end = pos + 1 >= n || (hashes[order[pos + 1]] % nbucket) as usize != cur;
+        let next = if end { (sym_idx + 1) | 1 } else { sym_idx + 1 };
+        ghash.extend_from_slice(&next.to_le_bytes());
+    }
+
+    let mut ro: Vec<u8> = rodata.clone();
+    while (ro.len() as u64) < dynstr_off {
+        ro.push(0);
+    }
+    ro.extend_from_slice(&dynstr);
+    while (ro.len() as u64) < dynsym_off {
+        ro.push(0);
+    }
+    ro.extend_from_slice(&dynsym);
+    while (ro.len() as u64) < rela_off {
+        ro.push(0);
+    }
+    ro.extend_from_slice(&rela);
+    while (ro.len() as u64) < ghash_off {
+        ro.push(0);
+    }
+    ro.extend_from_slice(&ghash);
+    while (ro.len() as u64) < rodata_len {
+        ro.push(0);
+    }
+
+    while (data.len() as u64) < dyn_off {
+        data.push(0);
+    }
+    let dynpairs: [(u64, u64); 15] = [
+        (1, libc_name_off),                    // DT_NEEDED
+        (1, libm_name_off),                    // DT_NEEDED
+        (0x6ffffef5, rodata_va + ghash_off),   // DT_GNU_HASH
+        (5, rodata_va + dynstr_off),           // DT_STRTAB
+        (6, rodata_va + dynsym_off),           // DT_SYMTAB
+        (9, 24),                               // DT_RELAENT
+        (10, dynstr.len() as u64),             // DT_STRSZ
+        (11, 24),                              // DT_SYMENT
+        (2, 24 * nn),                           // DT_PLTRELSZ
+        (20, 7),                               // DT_PLTREL
+        (23, rodata_va + rela_off),            // DT_JMPREL
+        (3, got_va),                           // DT_PLTGOT
+        (30, 8),                               // DT_FLAGS = DF_BIND_NOW
+        (21, 0),                               // DT_DEBUG, filled in by the loader
+        (14, soname_off),                      // DT_SONAME
+    ];
+    for (t, v) in dynpairs.iter() {
+        data.extend_from_slice(&t.to_le_bytes());
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&0u64.to_le_bytes()); // DT_NULL
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.extend_from_slice(&dynamic_va.to_le_bytes()); // GOT[0] = &_DYNAMIC
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    for _ in 0..nn {
+        data.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    // file image
+    let mut file: Vec<u8> = Vec::new();
+    let mut eh = [0u8; 64];
+    eh[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    eh[4] = 2;
+    eh[5] = 1;
+    eh[6] = 1;
+    eh[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    eh[18..20].copy_from_slice(&0x3Eu16.to_le_bytes());
+    eh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    eh[24..32].copy_from_slice(&entry_va.to_le_bytes());
+    eh[32..40].copy_from_slice(&64u64.to_le_bytes());
+    eh[40..48].copy_from_slice(&0u64.to_le_bytes());
+    eh[48..52].copy_from_slice(&0u32.to_le_bytes());
+    eh[52..54].copy_from_slice(&64u16.to_le_bytes());
+    eh[54..56].copy_from_slice(&56u16.to_le_bytes());
+    eh[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    eh[58..60].copy_from_slice(&0u16.to_le_bytes());
+    eh[60..62].copy_from_slice(&0u16.to_le_bytes());
+    eh[62..64].copy_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&eh);
+
+    let ph = |p_type: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64, al: u64| -> [u8; 56] {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(&p_type.to_le_bytes());
+        b[4..8].copy_from_slice(&flags.to_le_bytes());
+        b[8..16].copy_from_slice(&off.to_le_bytes());
+        b[16..24].copy_from_slice(&va.to_le_bytes());
+        b[24..32].copy_from_slice(&va.to_le_bytes());
+        b[32..40].copy_from_slice(&filesz.to_le_bytes());
+        b[40..48].copy_from_slice(&memsz.to_le_bytes());
+        b[48..56].copy_from_slice(&al.to_le_bytes());
+        b
+    };
+
+    let seg1_filesz = (text_va - base) + text_len + rodata_len;
+    file.extend_from_slice(&ph(6, 4, 64, base + 64, 56 * phnum, 56 * phnum, 8));
+    file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz, 0x1000));
+    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, data_len, data_len + m.bss_len, 0x1000));
+    file.extend_from_slice(&ph(3, 4, hdr_size, base + hdr_size, interp.len() as u64, interp.len() as u64, 1));
+    file.extend_from_slice(&ph(2, 6, data_va - base + dyn_off, dynamic_va, dyn_bytes, dyn_bytes, 8));
+    file.extend_from_slice(interp);
+
+    while (file.len() as u64) < text_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&ro);
+    while (file.len() as u64) < data_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&data);
+
+    // -g: same minimal line table and section header table as the static writer.
+    if !m.dbg_lines.is_empty() {
+        let mut dbg = build_debug_line(text_va, &m.dbg_files, &m.dbg_lines);
+
+        let mut shstr: Vec<u8> = vec![0];
+        shstr.extend_from_slice(b".debug_line");
+        shstr.push(0);
+        let n_debug_line = 1u32;
+        let n_shstrtab = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab");
+        shstr.push(0);
+
+        while file.len() % 8 != 0 {
+            file.push(0);
+        }
+        let dbg_off = file.len() as u64;
+        let dbg_size = dbg.len() as u64;
+        file.append(&mut dbg);
+
+        let shstr_off = file.len() as u64;
+        let shstr_size = shstr.len() as u64;
+        file.extend_from_slice(&shstr);
+
+        while file.len() % 8 != 0 {
+            file.push(0);
+        }
+        let sh_off = file.len() as u64;
+
+        push_shdr(&mut file, 0, 0, 0, 0, 0, 0); // NULL
+        push_shdr(&mut file, n_debug_line, 1, 0, dbg_off, dbg_size, 1);
+        push_shdr(&mut file, n_shstrtab, 3, 0, shstr_off, shstr_size, 1);
+
+        file[40..48].copy_from_slice(&sh_off.to_le_bytes()); // e_shoff
+        file[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        file[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        file[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+    }
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}

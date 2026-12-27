@@ -364,6 +364,8 @@ a C compiler for the Linux and Windows targets above.
 
 | Object | Bytes |
 |---|---|
+| hello world, x86-64, default (dynamic) | 8,528 |
+| hello world, x86-64, `-static` (self-contained) | 82,064 |
 | hello world, x86-64 | 28,688 |
 | hello world, PE | 23,552 |
 | hello world, AArch64 | 32,784 |
@@ -371,8 +373,26 @@ a C compiler for the Linux and Windows targets above.
 | same as `gcc -O2 -static` | 900,320 |
 | `gcc -O2 -static` stripped | 819,664 |
 
-No startup bloat, no libc, no dynamic loader: the executable is just your code
-plus about 4 KB of runtime.
+With `-static` there is no startup bloat, no libc and no dynamic loader: the
+executable is just your code plus about 4 KB of runtime. The default Linux
+x86-64 build is dynamically linked and about 8 KB, with the C library imported
+from the system.
+
+## Linking on Linux x86-64
+
+The default output for `--target=linux` is a dynamically linked ELF executable.
+rcc writes the program headers, the GNU hash table, the PLT, the GOT and the
+relocation tables itself, and the program imports `printf`, `malloc`, `memcpy`
+and the rest of the C library from the running system at startup
+(`DT_NEEDED libc.so.6` and `libm.so.6`, so `<math.h>` works without `-lm`).
+No libc development package, `ld`, `as` or `cc` is involved in producing it;
+only the shared objects every glibc system already has are needed at run time.
+
+`-static` returns to the self-contained executable: the built-in runtime is
+linked into the image and the binary carries its own libc. `-dynamic` is the
+default and can be given explicitly. Every other target (Win64, win32, i386,
+aarch64, armv7, macOS) always uses the self-contained path, and `-nostdlib`
+stays freestanding.
 
 ## What works
 

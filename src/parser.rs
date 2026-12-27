@@ -2403,6 +2403,7 @@ impl Parser {
                 Ty::Array(el, n) => {
                     let esz = size_of(el) as i64;
                     let mut out = Vec::new();
+                    let mut inited = vec![false; *n];
                     let mut i = 0i64;
                     loop {
                         if self.consume("}") {
@@ -2415,12 +2416,18 @@ impl Parser {
                                     let v = const_eval(&e).unwrap_or(0);
                                     for k in lo..=hi {
                                         out.push(self.mk_store(off2 as i64 + (k - lo) as i64 * esz, elty.clone(), v));
+                                        if k < *n {
+                                            inited[k] = true;
+                                        }
                                     }
                                     i = hi as i64 + 1;
                                 } else {
                                     let s = self.local_init(off2 as i64, &elty)?;
                                     out.extend(s);
                                     if let Some((k, _)) = loc {
+                                        if k < *n {
+                                            inited[k] = true;
+                                        }
                                         i = k as i64 + 1;
                                     }
                                 }
@@ -2429,6 +2436,7 @@ impl Parser {
                                 if i < *n as i64 {
                                     let s = self.local_init(off + i * esz, el)?;
                                     out.extend(s);
+                                    inited[i as usize] = true;
                                 } else {
                                     let _ = self.assign_expr()?;
                                 }
@@ -2440,11 +2448,17 @@ impl Parser {
                             break;
                         }
                     }
+                    for k in 0..*n {
+                        if !inited[k] {
+                            out.extend(self.zero_bytes(off + k as i64 * esz, esz as usize));
+                        }
+                    }
                     Ok(out)
                 }
                 Ty::Struct(sd) => {
                     let members = sd.members.borrow().clone();
                     let mut out = Vec::new();
+                    let mut inited = vec![false; members.len()];
                     let mut i = 0usize;
                     loop {
                         if self.consume("}") {
@@ -2456,6 +2470,7 @@ impl Parser {
                                 out.extend(st);
                                 if let Some(m) = members.iter().find(|m| m.offset == off2 - off as usize) {
                                     if let Some(pos) = members.iter().position(|x| x.name == m.name) {
+                                        inited[pos] = true;
                                         i = pos + 1;
                                     }
                                 }
@@ -2465,6 +2480,7 @@ impl Parser {
                                     let m = &members[i];
                                     let st = self.local_init(off + m.offset as i64, &m.ty)?;
                                     out.extend(st);
+                                    inited[i] = true;
                                 }
                                 i += 1;
                             }
@@ -2472,6 +2488,12 @@ impl Parser {
                         if !self.consume(",") {
                             self.expect("}")?;
                             break;
+                        }
+                    }
+                    for k in 0..members.len() {
+                        if !inited[k] {
+                            let m = &members[k];
+                            out.extend(self.zero_bytes(off + m.offset as i64, size_of(&m.ty)));
                         }
                     }
                     Ok(out)
@@ -2542,6 +2564,16 @@ impl Parser {
                 }),
             },
         })
+    }
+
+    // C requires the unmentioned part of a partly initialized local aggregate to
+    // start out as zero. Byte stores keep it type independent.
+    fn zero_bytes(&self, off: i64, n: usize) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        for k in 0..n {
+            out.push(self.mk_store(off + k as i64, Ty::Char, 0));
+        }
+        out
     }
 
     // ---------- expressions ----------

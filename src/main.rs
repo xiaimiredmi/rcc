@@ -60,6 +60,9 @@ struct Opts {
     includes: Vec<String>,
     link_args: Vec<String>,
     nostdlib: bool,
+    /// -static: link the built-in C runtime and write a self-contained executable
+    /// instead of the default dynamically linked ELF
+    static_link: bool,
     verbose: bool,
     freestanding: bool,
     abi: Abi,
@@ -90,6 +93,7 @@ impl Default for Opts {
             includes: Vec::new(),
             link_args: Vec::new(),
             nostdlib: false,
+            static_link: false,
             verbose: false,
             freestanding: false,
             abi: default_abi(),
@@ -235,7 +239,9 @@ fn usage() {
          -g                 keep symbols and source file names\n  \
          --target=<t>       target: linux, windows, aarch64,\n                     i386, armv7, win32\n  \
          --std=<c89..c23>   language standard\n  \
-         -nostdlib          do not link the C runtime\n  \
+         -static            link the built-in C runtime and write a self-contained executable\n  \
+-dynamic           link against the system C library (default on linux x86-64)\n  \
+-nostdlib          do not link the C runtime\n  \
          -ffreestanding     freestanding environment\n  \
          -Wl,<arg>          pass <arg> to the linker\n  \
          -T <script>        linker script (bare metal)\n  \
@@ -689,6 +695,10 @@ fn run(args: &[String]) -> Result<(), String> {
             o.deps = DepsMode::MD;
         } else if a == "-MMD" {
             o.deps = DepsMode::MMD;
+        } else if a == "-static" || a == "--static" {
+            o.static_link = true;
+        } else if a == "-dynamic" || a == "--dynamic" {
+            o.static_link = false;
         } else if a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs" {
             o.nostdlib = true;
         } else if a == "-ffreestanding" {
@@ -1070,15 +1080,27 @@ fn run(args: &[String]) -> Result<(), String> {
         if int_objs.is_empty() {
             return Err("nothing to link (internal linker)".to_string());
         }
+        // Default on the Linux SysV target: a dynamically linked executable that
+        // imports the C library instead of carrying a copy. -static, -nostdlib and
+        // every other ABI keep the self-contained runtime.
+        let dynamic = !o.nostdlib && !o.static_link && o.abi == Abi::SysV;
         let mut all = if o.nostdlib {
             Vec::new()
+        } else if dynamic {
+            runtime::helpers(o.abi)?
         } else {
             runtime::objects(o.abi, &include_dirs, o.verbose)?
         };
         all.append(&mut int_objs);
         let m = link::merge(&all)?;
         match o.abi {
-            Abi::SysV => link::write_elf(&m, "_start", &out)?,
+            Abi::SysV => {
+                if dynamic {
+                    link::write_elf_dynamic(&m, "main", &out)?
+                } else {
+                    link::write_elf(&m, "_start", &out)?
+                }
+            }
             Abi::Win64 => link::write_pe(&m, "mainCRTStartup", &out)?,
             Abi::A64 => link::write_elf_machine(&m, "_start", &out, 0xB7)?,
             Abi::Darwin => crate::macho::write_macho(&m, "_start", &out, false)?,

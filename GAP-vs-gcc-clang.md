@@ -161,6 +161,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 ## 10. What already matches GCC (to avoid underestimating it)
 
 - Integer and floating-point code generation on all six backends with zero FAILs (x64 55, i386 45, a64 49, armv7 45, win64 49, win32 compile and link)
+- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 106 pass / 0 fail / 1 documented skip (long double %Lf through a system printf)
 - Struct pass-by-value and return (private convention, functionally correct)
 - Designated initializers, statement expressions, `typeof`, case ranges, `##`, `_Static_assert`, `__attribute__((aligned/packed))`
 - The full x64 `__int128` set including division and modulo, two-slot returns and global initialization; t50 is 23/23 and matches gcc line by line
@@ -171,7 +172,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 1. ~~Predefined macros plus `__FILE__`/`__LINE__`~~ landed; ~~working `#line`, `__has_include`/`__has_*`~~ landed except `__has_feature`
 2. printf precision, `%e`, `%+`, `%#`; scanf `%f/%x/%u`
-3. `<math.h>` plus libm
+3. ~~`<math.h>` plus libm~~ landed; the dynamic build imports the system libm automatically
 4. `.a` static libraries and linking external `.o` files
 5. Struct and va_list ABI alignment with the platform
 6. Inline assembly: jcc, multiple lines, asm goto, ALTERNATIVE

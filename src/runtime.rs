@@ -3057,3 +3057,132 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
     out.push(obj);
     Ok(out)
 }
+
+/// Helpers the compiler emits calls to. A dynamically linked program takes its
+/// C library from the system, so only these internal helpers are linked in.
+const HELPERS_SYSV: &str = r#"
+struct rcc_dr { unsigned long qh; unsigned long ql; unsigned long rh; unsigned long rl; };
+
+long write(int fd, char *buf, unsigned long n);
+void _exit(int code);
+
+void __rcc_divzero(void) {
+    write(2, "rcc: division by zero\n", 22);
+    _exit(131);
+}
+
+static void __rcc_neg128(unsigned long *hi, unsigned long *lo) {
+    unsigned long l = ~(*lo) + 1;
+    *hi = ~(*hi) + ((l == 0) ? 1UL : 0UL);
+    *lo = l;
+}
+
+struct rcc_dr __rcc_udiv128(unsigned long nh, unsigned long nl, unsigned long dh, unsigned long dl) {
+    struct rcc_dr r;
+    unsigned long rhi = 0, rlo = 0, qhi = 0, qlo = 0;
+    int i;
+    if (dh == 0 && dl == 0) { __rcc_divzero(); }
+    for (i = 127; i >= 0; i--) {
+        unsigned long nbit = (nh >> 63) & 1;
+        nh = (nh << 1) | (nl >> 63);
+        nl = nl << 1;
+        unsigned long rc = rlo >> 63;
+        rlo = rlo << 1;
+        rhi = (rhi << 1) | rc;
+        rlo = rlo | nbit;
+        if (rhi > dh || (rhi == dh && rlo >= dl)) {
+            unsigned long slo = rlo;
+            rlo = slo - dl;
+            unsigned long bor = (rlo > slo) ? 1UL : 0UL;
+            rhi = rhi - dh - bor;
+            if (i >= 64) { qhi |= (1UL << (i - 64)); } else { qlo |= (1UL << i); }
+        }
+    }
+    r.qh = qhi;
+    r.ql = qlo;
+    r.rh = rhi;
+    r.rl = rlo;
+    return r;
+}
+
+struct rcc_dr __rcc_sdiv128(unsigned long nh, unsigned long nl, unsigned long dh, unsigned long dl) {
+    int an = (nh >> 63) & 1;
+    int bn = (dh >> 63) & 1;
+    if (an) { __rcc_neg128(&nh, &nl); }
+    if (bn) { __rcc_neg128(&dh, &dl); }
+    struct rcc_dr r = __rcc_udiv128(nh, nl, dh, dl);
+    if (an ^ bn) { __rcc_neg128(&r.qh, &r.ql); }
+    if (an) { __rcc_neg128(&r.rh, &r.rl); }
+    return r;
+}
+
+int __rcc_popcount(unsigned long x) {
+    int n = 0;
+    while (x) {
+        n = n + 1;
+        x = x & (x - 1);
+    }
+    return n;
+}
+
+int __cxa_atexit(void (*fn)(void *), void *arg, void *dso);
+
+static void (*__rcc_atexit_fn[64])(void);
+static int __rcc_atexit_count = 0;
+static int __rcc_atexit_registered = 0;
+
+static void __rcc_atexit_run(void *unused) {
+    int i = __rcc_atexit_count;
+    while (i > 0) {
+        i = i - 1;
+        __rcc_atexit_fn[i]();
+    }
+}
+
+int atexit(void (*fn)(void)) {
+    if (__rcc_atexit_count >= 64) { return -1; }
+    __rcc_atexit_fn[__rcc_atexit_count] = fn;
+    __rcc_atexit_count = __rcc_atexit_count + 1;
+    if (!__rcc_atexit_registered) {
+        __rcc_atexit_registered = 1;
+        __cxa_atexit(__rcc_atexit_run, (void *)0, (void *)0);
+    }
+    return 0;
+}
+"#;
+
+const HELPERS_SYSV_ASM: &str = r#"
+.globl __rcc_vla
+__rcc_vla:
+  push %rbp
+  mov %rsp, %rbp
+  mov %rdi, %rax
+  add $15, %rax
+  and $-16, %rax
+  sub %rax, %rsp
+  mov %rsp, %rax
+  leave
+  ret
+"#;
+
+/// Object fragments for a dynamically linked SysV program: the codegen helper
+/// routines only, no C library.
+pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {
+    if abi != Abi::SysV {
+        return Ok(Vec::new());
+    }
+    let toks = Preprocessor::new(Vec::new())
+        .preprocess_str(HELPERS_SYSV, "<rcc-helpers>")
+        .map_err(|e| format!("runtime helpers (preprocess): {}", e))?;
+    let prog = Parser::new(toks, abi, false)
+        .runtime_lp64()
+        .parse_program()
+        .map_err(|e| format!("runtime helpers (parse): {}", e))?;
+    let asm = Codegen::new(abi)
+        .gen_program(&prog)
+        .map_err(|e| format!("runtime helpers (codegen): {}", e))?;
+    let c = assembler::assemble(&asm).map_err(|e| format!("runtime helpers (assemble): {}", e))?;
+    let v = assembler::assemble(HELPERS_SYSV_ASM)
+        .map_err(|e| format!("runtime helpers (assemble vla): {}", e))?;
+    Ok(vec![c, v])
+}
