@@ -78,7 +78,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 - **Structs passed and returned by value use a private convention**: the caller passes a pointer to a copy and the callee copies it into its own frame. Self-consistent, but **passing a struct to a system library function will be wrong** because SysV, AAPCS and Win64 all do something else [doc]
 - **va_list is not the real ABI**: only a "pointer on the stack" model, with no SysV register save area and no Win64 shadow space. A variadic function of your own called from outside code reads the wrong arguments, and `printf` is rcc's own implementation, not glibc [doc + audit]
-- **setjmp/longjmp unusable**: the x64 stub restoring a frame faults with SIGSEGV, and non-SysV backends emit no symbols at all [doc]
+- **setjmp/longjmp work on x86-64 System V** in the contexts C allows (the controlling expression of `if` and `switch`, and an expression statement): the built-in stub saves the callee-saved registers, the stack pointer and the return address, and in the default dynamic build glibc provides the pair instead, with a `jmp_buf` wide enough for both. Other backends still emit no pair [measured: `tests/t103_setjmp.c`]
 - `long double` ABI incompatible: the value is correct inside rcc code, but it crosses a call boundary as a pointer rather than in the x87 MEMORY class gcc uses
 - x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly, and %Lf printed through glibc printf by that path matches gcc as well
 - Bit-field ABI details not fully aligned with GCC
@@ -179,5 +179,5 @@ used to take the wrong branch. That was the single largest cause of "does not co
 7. The 18-file deref cluster in the selection
 8. `_Generic`, `_Thread_local`, C23 `bool`/`nullptr`/`_Alignas`
 9. DWARF debug information
-10. setjmp/longjmp
+10. ~~setjmp/longjmp~~ landed on x86-64 System V; other backends still open
 11. ~~`long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting~~ landed on x86-64 System V, including the variadic MEMORY-class call boundary; a prototyped argument or return value still uses the private pointer convention

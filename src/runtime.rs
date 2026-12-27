@@ -173,7 +173,10 @@ setjmp:
   xor %eax, %eax
   ret
 
-# longjmp(env in %rdi, val in %rsi): restore state, return to saved setjmp
+# longjmp(env in %rdi, val in %rsi): restore state, return to saved setjmp.
+# The stack slot the call pushed is scratch space for whoever runs next, so the
+# return address is saved separately and pushed again here; the stack pointer
+# ends up exactly where it stood after the setjmp call returned.
 .globl longjmp
 longjmp:
   mov 0(%rdi), %rbx
@@ -182,14 +185,15 @@ longjmp:
   mov 24(%rdi), %r13
   mov 32(%rdi), %r14
   mov 40(%rdi), %r15
-  mov 48(%rdi), %rsp
-  mov 56(%rdi), %rax
-  push %rax
   mov %rsi, %rax
   test %rax, %rax
   jnz lj_done
   mov $1, %eax
 lj_done:
+  mov 48(%rdi), %r11
+  mov 56(%rdi), %rdx
+  lea 8(%r11), %rsp
+  push %rdx
   ret
 .globl printf
 printf:

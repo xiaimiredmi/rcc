@@ -339,7 +339,7 @@ arithmetic.
   resolution.
 * `stdarg.h` / varargs ABI: only a stack `char*` model; SysV register save
   area / Win64 shadow space are not spilled or restored.
-* `setjmp`/`longjmp`: restored-frame path segfaults; non-SysV backends ship no
+* `setjmp`/`longjmp`: provided on x86-64 System V only; other backends ship no
   setjmp/longjmp symbols.
 * `typeof_unqual` and `#embed` are not implemented.
 * Remaining selection blockers: `#error` x16 (word-length/HZ assertions).
@@ -470,9 +470,9 @@ These are known and tracked:
   everywhere else. A prototyped argument or a return value uses the private
   convention above, so it does not interoperate with a gcc-built object; a
   variadic one follows the System V MEMORY class and does.
-* `setjmp`/`longjmp` is work in progress: the x86-64 stub is not running yet,
-  and the pair is not part of the test suite. Threads and sockets are not in the
-  bundled library.
+* `setjmp`/`longjmp` are real on x86-64 System V, and only in the contexts C
+  allows (the controlling expression of `if` or `switch`, and an expression
+  statement). Threads and sockets are not in the bundled library.
 * `typeof_unqual` and `#embed` are not implemented.
 * `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
 * Bit-fields wider than their base type are rejected rather than truncated.

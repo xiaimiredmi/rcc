@@ -11,7 +11,7 @@
  *   win64       : rbx,rbp,rdi,rsi,r12,r13,r14,r15, rsp, retaddr
  *   win32 cdecl : ebx,ebp,esi,edi, esp, retaddr
  */
-typedef long __rcc_jmp_buf[16];
+typedef long __rcc_jmp_buf[32];
 typedef __rcc_jmp_buf jmp_buf;
 
 /* setjmp returns 0 when returning originally; nonzero when resumed via longjmp. */
