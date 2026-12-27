@@ -374,6 +374,9 @@ impl CodegenA64 {
             Ty::Double => {
                 self.e.ldr_d(D0, X0, 0);
             }
+            Ty::LongDouble => {
+                return Err("long double is not implemented for this target".to_string())
+            }
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.e.ldrb(X0, X0, 0),
                 Ty::Short => self.e.ldrh(X0, X0, 0),
@@ -397,6 +400,9 @@ impl CodegenA64 {
             Ty::Double => {
                 self.e.fmov_x_d(X0, D0);
                 self.e.str_x(X0, X1, 0);
+            }
+            Ty::LongDouble => {
+                return Err("long double is not implemented for this target".to_string())
             }
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.e.strb(X0, X1, 0),

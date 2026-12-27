@@ -862,11 +862,20 @@ impl Parser {
             return Err(self.err("expected a type specifier"));
         }
 
-        if n_long >= 1 && matches!(base, Some(Ty::Double)) && !self.warned_long_double {
-            self.warned_long_double = true;
-            self.program
-                .warnings
-                .push("long double is treated as double; 80-bit x87 is not implemented".to_string());
+        if n_long >= 1 && matches!(base, Some(Ty::Double)) {
+            // A true 80-bit x87 value exists only for x86-64 System V, which is
+            // the ABI the x64 backend implements. Elsewhere `long double`
+            // collapses to `double`, which the ABI defines as correct on Win64
+            // and i386 and keeps the aarch64/armv7 ports building.
+            if matches!(self.abi, Abi::SysV) {
+                base = Some(Ty::LongDouble);
+            } else if !self.warned_long_double {
+                self.warned_long_double = true;
+                self.program.warnings.push(
+                    "long double is treated as double on this target; 80-bit x87 is x86-64 System V only"
+                        .to_string(),
+                );
+            }
         }
 
         let ty = if let Some(b) = base {
@@ -1615,6 +1624,24 @@ impl Parser {
                     }
                     _ => {}
                 }
+                if ty.is_long_double() {
+                    // Store the initializer as a true 80-bit x87 constant so the
+                    // object is valid for any reader of the section.
+                    let d = match &e.kind {
+                        NodeKind::Float(x) => *x,
+                        _ => {
+                            let iv = const_eval(&e).ok_or_else(|| {
+                                self.err("global initializer must be a constant expression")
+                            })?;
+                            iv as f64
+                        }
+                    };
+                    g.items.push((
+                        off,
+                        InitItem::Bytes(crate::types::f64_to_x87(d).to_vec()),
+                    ));
+                    return Ok(());
+                }
                 if *ty == Ty::Double || ty.is_float() {
                     let d = match &e.kind {
                         NodeKind::Float(x) => *x,
@@ -1676,12 +1703,12 @@ impl Parser {
         let mut params: Vec<(i64, Ty)> = Vec::new();
         // A structure returned by value travels through a hidden pointer that
         // the caller supplies as an extra leading argument
-        let ret_slot = if f.ret.is_aggregate() {
+        let ret_slot = if f.ret.is_byref() {
             self.new_local(&Ty::Ptr(Box::new(Ty::Void)))
         } else {
             0
         };
-        let sret = f.ret.is_aggregate() as usize;
+        let sret = f.ret.is_byref() as usize;
         let mut ptypes: Vec<Ty> = Vec::new();
         if sret == 1 {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
@@ -1694,7 +1721,7 @@ impl Parser {
             let off = match plocs[li] {
                 // A structure always owns a frame slot: the incoming value is
                 // a pointer and the callee needs somewhere to keep its copy
-                _ if ty.is_aggregate() => self.new_local(ty),
+                _ if ty.is_byref() => self.new_local(ty),
                 ArgLoc::Gp(_) | ArgLoc::Fp(_) => self.new_local(ty),
                 ArgLoc::Stack(k) => self.abi.stack_arg_off_k(k),
             };
@@ -2584,9 +2611,31 @@ impl Parser {
         }
     }
 
+    fn to_long_double(&self, n: Node) -> Node {
+        if n.ty.is_long_double() {
+            return n;
+        }
+        Node {
+            kind: NodeKind::Cast(Box::new(n)),
+            ty: Ty::LongDouble,
+        }
+    }
+
     fn new_bin(&mut self, op: BinOp, lhs: Node, rhs: Node) -> Result<Node, String> {
         let lt = lhs.ty.decay();
         let rt = rhs.ty.decay();
+
+        // 80-bit long double wins over double in the usual arithmetic
+        // conversions; comparisons still produce an int.
+        if lt.is_long_double() || rt.is_long_double() {
+            let l = self.to_long_double(lhs);
+            let r = self.to_long_double(rhs);
+            let ty = match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le => Ty::Int,
+                _ => Ty::LongDouble,
+            };
+            return Ok(self.mk(op, l, r, ty));
+        }
 
         // Floating point: both sides are first promoted to double for arithmetic and comparison
         if lt.is_float() || rt.is_float() {
@@ -3221,6 +3270,10 @@ impl Parser {
             }
             let is_hex = t.text.starts_with("0x") || t.text.starts_with("0X");
             if !is_hex && (t.text.contains('.') || t.text.contains('e') || t.text.contains('E')) {
+                // A trailing L asks for long double; the value is parsed as a
+                // double and converted, so bits beyond 53 stay zero.
+                let want_long = t.text.ends_with('L')
+                    || (t.text.ends_with('l') && !t.text.ends_with("ll"));
                 let txt: String = t
                     .text
                     .trim_end_matches(['f', 'F', 'l', 'L'])
@@ -3232,7 +3285,11 @@ impl Parser {
                     .map_err(|_| self.err(&format!("bad floating literal '{}'", t.text)))?;
                 return Ok(Node {
                     kind: NodeKind::Float(v),
-                    ty: Ty::Double,
+                    ty: if want_long && matches!(self.abi, Abi::SysV) {
+                        Ty::LongDouble
+                    } else {
+                        Ty::Double
+                    },
                 });
             }
             // Integer literal suffix validation: the preprocessing stage accepted pp-number loosely,
@@ -3379,6 +3436,7 @@ impl Parser {
                             let need_cast = want.is_int128()
                                 || have.is_int128()
                                 || want.is_float() != have.is_float()
+                                || want.is_long_double() != have.is_long_double()
                                 || want.bitint_width().is_some()
                                 || have.bitint_width().is_some();
                             if need_cast {

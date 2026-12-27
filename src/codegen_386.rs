@@ -308,6 +308,7 @@ impl Codegen386 {
             Ty::Int => self.e.load_reg(EAX, 4),
             Ty::Long | Ty::Ptr(_) => self.e.load_reg(EAX, 4),
             Ty::Double => self.e.fld_m64(EAX, 0),
+            Ty::LongDouble => return Err("long double is not implemented for this target".to_string()),
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.e.load_reg_u(EAX, 1),
                 Ty::Short => self.e.load_reg_u(EAX, 2),

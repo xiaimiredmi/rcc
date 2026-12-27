@@ -126,6 +126,12 @@ pub struct Codegen {
     nostdlib: bool,
     debug: bool,
     src_file: String,
+    /// Frame offset where the `long double` temporary area starts, the number
+    /// of slots handed out in the current statement, and the high-water mark
+    /// used to size the frame.
+    ld_base: i64,
+    ld_next: i64,
+    ld_max: i64,
 }
 
 impl Codegen {
@@ -145,6 +151,9 @@ impl Codegen {
             nostdlib: false,
             debug: false,
             src_file: String::new(),
+            ld_base: 0,
+            ld_next: 0,
+            ld_max: 0,
         }
     }
 
@@ -298,6 +307,18 @@ impl Codegen {
     /// Produce a true/false value in %rax (floats are first reduced to 0/1, then cmp $0 as usual).
     fn gen_cond(&mut self, n: &Node) -> Result<(), String> {
         self.gen_expr(n)?;
+        if n.ty.is_long_double() {
+            // Compare against zero in the x87 stack; a NaN compares unequal,
+            // which is what C requires of a truth test.
+            self.w("  fldt (%rax)");
+            self.w("  fldz");
+            self.w("  fucomip %st(1), %st");
+            self.w("  fstp %st(0)");
+            self.w("  setne %al");
+            self.w("  setp %cl");
+            self.w("  or %cl, %al");
+            self.w("  movzbl %al, %eax");
+        }
         if n.ty.is_float() {
             self.w("  xorpd %xmm1, %xmm1");
             self.w("  comisd %xmm1, %xmm0");
@@ -499,13 +520,16 @@ impl Codegen {
                 frame_need = end;
             }
         }
-        let frame = align_to(frame_need, 16);
-        if frame > 0 {
-            self.emit(format_args!("  sub ${}, %rsp", frame));
-        }
+        // The frame also needs room for the long double temporaries, whose
+        // count is only known after the body is generated, so the size is
+        // patched in at the end of this function.
+        self.ld_base = frame_need as i64;
+        self.ld_next = 0;
+        self.ld_max = 0;
+        self.w("  sub $__RCC_FRAME__, %rsp");
 
         // Move register arguments to the stack: integers use GP registers, floats use xmm, each with its own index sequence.
-        let sret = f.ret.is_aggregate() as usize;
+        let sret = f.ret.is_byref() as usize;
         let mut ptypes: Vec<Ty> = Vec::new();
         if sret == 1 {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
@@ -530,7 +554,7 @@ impl Codegen {
         }
         let mut li = sret;
         for (i, (off, ty)) in f.params.iter().enumerate() {
-            if ty.is_aggregate() {
+            if ty.is_byref() {
                 // Structures arrive as a pointer to a caller-owned copy; the
                 // callee keeps its own copy so that writes do not escape
                 let size = size_of(ty);
@@ -617,7 +641,44 @@ impl Codegen {
             }
         }
         self.w("  ret");
+        let need = self.ld_base as usize + self.ld_max as usize * 16;
+        let total = align_to(need, 16);
+        let repl = if total > 0 {
+            format!("  sub ${}, %rsp", total)
+        } else {
+            String::new()
+        };
+        self.out = self.out.replacen("  sub $__RCC_FRAME__, %rsp", &repl, 1);
         Ok(())
+    }
+
+    /// Hand out a 16-byte frame slot that holds one `long double` temporary.
+    /// Slots are recycled per statement, so the count only has to cover the
+    /// deepest single expression.
+    fn ld_alloc(&mut self) -> i64 {
+        let off = -(self.ld_base + 16 * (self.ld_next + 1));
+        self.ld_next += 1;
+        if self.ld_next > self.ld_max {
+            self.ld_max = self.ld_next;
+        }
+        off
+    }
+
+    /// Copy the 16-byte object whose address is in %rax into a temp slot and
+    /// leave the slot address in %rax.
+    fn ld_to_slot(&mut self, slot: i64) {
+        self.w("  mov %rax, %rsi");
+        self.emit(format_args!("  lea {}(%rbp), %rdi", slot));
+        self.w("  mov $16, %ecx");
+        self.w("  rep movsb");
+        self.emit(format_args!("  lea {}(%rbp), %rax", slot));
+    }
+
+    /// Pop the x87 stack top into a temp slot and leave its address in %rax.
+    fn ld_fstp_slot(&mut self, slot: i64) -> i64 {
+        self.emit(format_args!("  fstpt {}(%rbp)", slot));
+        self.emit(format_args!("  lea {}(%rbp), %rax", slot));
+        slot
     }
 
     // ---------- Addresses & loads/stores ----------
@@ -665,6 +726,9 @@ impl Codegen {
             Ty::Int => self.w("  movslq (%rax), %rax"),
             Ty::Long | Ty::Ptr(_) => self.w("  mov (%rax), %rax"),
             Ty::Double => self.w("  movsd (%rax), %xmm0"),
+            // The value model for long double is the address of a 16-byte
+            // object, the same as an aggregate, so loading is a no-op.
+            Ty::LongDouble => {}
             Ty::BitInt(n) => match bitint_storage(*n) {
                 1 => self.w("  movsbq (%rax), %rax"),
                 2 => self.w("  movswq (%rax), %rax"),
@@ -723,6 +787,12 @@ impl Codegen {
                 let sz = size_of(ty);
                 self.w("  mov %rax, %rsi");
                 self.emit(format_args!("  mov ${}, %rcx", sz));
+                self.w("  rep movsb");
+            }
+            Ty::LongDouble => {
+                // The value is the address of a 16-byte object; copy it whole.
+                self.w("  mov %rax, %rsi");
+                self.w("  mov $16, %ecx");
                 self.w("  rep movsb");
             }
             Ty::Int128 | Ty::Unsigned128 => {
@@ -1058,7 +1128,135 @@ impl Codegen {
         Ok(())
     }
 
+    /// 80-bit binary operation. Both operands are materialized as 16-byte
+    /// objects, loaded onto the x87 stack and combined there; the result is a
+    /// fresh temporary whose address ends up in %rax.
+    fn gen_bin_ld(&mut self, op: &BinOp, lhs: &Node, rhs: &Node) -> Result<(), String> {
+        self.gen_expr(lhs)?;
+        let a = self.ld_alloc();
+        self.ld_to_slot(a);
+        self.gen_expr(rhs)?;
+        let b = self.ld_alloc();
+        self.ld_to_slot(b);
+        self.emit(format_args!("  fldt {}(%rbp)", a));
+        self.emit(format_args!("  fldt {}(%rbp)", b));
+        match op {
+            BinOp::Add => {
+                self.w("  faddp");
+                let r = self.ld_alloc();
+                self.ld_fstp_slot(r);
+            }
+            BinOp::Sub => {
+                // st(1) - st(0) is lhs - rhs
+                self.w("  fsubrp");
+                let r = self.ld_alloc();
+                self.ld_fstp_slot(r);
+            }
+            BinOp::Mul => {
+                self.w("  fmulp");
+                let r = self.ld_alloc();
+                self.ld_fstp_slot(r);
+            }
+            BinOp::Div => {
+                self.w("  fdivrp");
+                let r = self.ld_alloc();
+                self.ld_fstp_slot(r);
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le => {
+                // With st(0) = rhs and st(1) = lhs, fucomip sets the flags for
+                // rhs - lhs, so the ordered comparisons read as greater-than.
+                self.w("  fucomip %st(1), %st");
+                self.w("  fstp %st(0)");
+                match op {
+                    BinOp::Eq => {
+                        self.w("  sete %al");
+                        self.w("  setnp %cl");
+                        self.w("  and %cl, %al");
+                    }
+                    BinOp::Ne => {
+                        self.w("  setne %al");
+                        self.w("  setp %cl");
+                        self.w("  or %cl, %al");
+                    }
+                    BinOp::Lt => self.w("  seta %al"),
+                    _ => self.w("  setae %al"),
+                }
+                self.w("  movzbl %al, %eax");
+            }
+            _ => {
+                return Err(format!(
+                    "operator not supported for long double (only + - * / and comparisons): {:?}",
+                    op
+                ))
+            }
+        }
+        Ok(())
+    }
+
     fn cast_to(&mut self, dst: &Ty, src: &Ty) -> Result<(), String> {
+        // 80-bit long double keeps its value in memory, so every conversion
+        // below routes the value through a frame slot and the x87 stack.
+        if dst.is_long_double() {
+            if src.is_long_double() {
+                return Ok(());
+            }
+            if src.is_int128() {
+                return Err(
+                    "conversion from a 128-bit integer to long double is not implemented"
+                        .to_string(),
+                );
+            }
+            let slot = self.ld_alloc();
+            if src.is_float() {
+                self.emit(format_args!("  movsd %xmm0, {}(%rbp)", slot));
+                self.emit(format_args!("  fldl {}(%rbp)", slot));
+                self.emit(format_args!("  fstpt {}(%rbp)", slot));
+                self.emit(format_args!("  lea {}(%rbp), %rax", slot));
+                return Ok(());
+            }
+            if !(src.is_integer() || src.is_ptr()) {
+                return Err(format!("cannot convert {} to long double", src.describe()));
+            }
+            if src.is_unsigned() && size_of(src) == 8 {
+                // A 64-bit unsigned value above 2^63 reads as negative through
+                // fildq; halve it with the low bit folded in, then double the
+                // x87 result, which is exact.
+                self.w("  mov %rax, %rdx");
+                self.w("  and $1, %edx");
+                self.w("  shr $1, %rax");
+                self.w("  or %rdx, %rax");
+                self.emit(format_args!("  mov %rax, {}(%rbp)", slot));
+                self.emit(format_args!("  fildq {}(%rbp)", slot));
+                self.w("  fadd %st(0), %st(0)");
+            } else {
+                self.emit(format_args!("  mov %rax, {}(%rbp)", slot));
+                self.emit(format_args!("  fildq {}(%rbp)", slot));
+            }
+            self.emit(format_args!("  fstpt {}(%rbp)", slot));
+            self.emit(format_args!("  lea {}(%rbp), %rax", slot));
+            return Ok(());
+        }
+        if src.is_long_double() {
+            if dst.is_int128() {
+                return Err(
+                    "conversion from long double to a 128-bit integer is not implemented"
+                        .to_string(),
+                );
+            }
+            let slot = self.ld_alloc();
+            if dst.is_float() {
+                self.w("  fldt (%rax)");
+                self.emit(format_args!("  fstpl {}(%rbp)", slot));
+                self.emit(format_args!("  movsd {}(%rbp), %xmm0", slot));
+                return Ok(());
+            }
+            // Truncate toward zero regardless of the rounding mode.
+            self.w("  fldt (%rax)");
+            self.emit(format_args!("  fisttpll {}(%rbp)", slot));
+            self.emit(format_args!("  mov {}(%rbp), %rax", slot));
+            self.truncate_to(dst);
+            return Ok(());
+        }
         if dst.is_float() && src.is_float() {
             return Ok(());
         }
@@ -1164,6 +1362,22 @@ impl Codegen {
                 }
             }
             NodeKind::Float(v) => {
+                if n.ty.is_long_double() {
+                    // Materialize the 80-bit constant in a frame slot and yield
+                    // its address, which is the value model for long double.
+                    let slot = self.ld_alloc();
+                    let enc = f64_to_x87(*v);
+                    let lo = u64::from_le_bytes([
+                        enc[0], enc[1], enc[2], enc[3], enc[4], enc[5], enc[6], enc[7],
+                    ]);
+                    let hi = u16::from_le_bytes([enc[8], enc[9]]);
+                    self.emit(format_args!("  movabs ${}, %rax", lo as i64));
+                    self.emit(format_args!("  mov %rax, {}(%rbp)", slot));
+                    self.emit(format_args!("  movq $0, {}(%rbp)", slot + 8));
+                    self.emit(format_args!("  movw ${}, {}(%rbp)", hi, slot + 8));
+                    self.emit(format_args!("  lea {}(%rbp), %rax", slot));
+                    return Ok(());
+                }
                 self.emit(format_args!("  movabs ${}, %rax", v.to_bits() as i64));
                 self.w("  movq %rax, %xmm0");
             }
@@ -1212,7 +1426,12 @@ impl Codegen {
                 self.gen_addr(lhs)?;
                 self.push();
                 self.gen_expr(rhs)?;
-                if lhs.ty.is_float() != rhs.ty.is_float() || lhs.ty.is_int128() || rhs.ty.is_int128() {
+                if lhs.ty.is_float() != rhs.ty.is_float()
+                    || lhs.ty.is_long_double()
+                    || rhs.ty.is_long_double()
+                    || lhs.ty.is_int128()
+                    || rhs.ty.is_int128()
+                {
                     self.cast_to(&lhs.ty, &rhs.ty)?;
                 }
                 self.pop("%rdi");
@@ -1220,7 +1439,7 @@ impl Codegen {
                     self.trunc_bitint(bw, !lhs.ty.is_unsigned());
                 }
                 self.store(&lhs.ty)?;
-                if lhs.ty.is_aggregate() {
+                if lhs.ty.is_byref() {
                     self.w("  mov %rdi, %rax");
                 }
             }
@@ -1290,6 +1509,34 @@ impl Codegen {
                 self.w("  ud2");
             }
             NodeKind::Un { op, e } => {
+                if e.ty.is_long_double() {
+                    self.gen_expr(e)?;
+                    match op {
+                        UnOp::Neg => {
+                            self.w("  fldt (%rax)");
+                            self.w("  fchs");
+                            let slot = self.ld_alloc();
+                            self.ld_fstp_slot(slot);
+                            return Ok(());
+                        }
+                        UnOp::Not => {
+                            self.w("  fldt (%rax)");
+                            self.w("  fldz");
+                            self.w("  fucomip %st(1), %st");
+                            self.w("  fstp %st(0)");
+                            self.w("  sete %al");
+                            self.w("  setnp %cl");
+                            self.w("  and %cl, %al");
+                            self.w("  movzbl %al, %eax");
+                            return Ok(());
+                        }
+                        UnOp::BitNot => {
+                            return Err(
+                                "operator ~ is not defined for long double".to_string()
+                            )
+                        }
+                    }
+                }
                 self.gen_expr(e)?;
                 if n.ty.is_float() || e.ty.is_float() {
                     match op {
@@ -1343,6 +1590,30 @@ impl Codegen {
                 }
             }
             NodeKind::IncDec { e, inc, prefix } => {
+                if e.ty.is_long_double() {
+                    // ±1.0 in the x87 stack: fld1 then add/sub, stored straight
+                    // back to the lvalue.
+                    self.gen_addr(e)?;
+                    self.push();
+                    let old = self.ld_alloc();
+                    self.w("  mov (%rsp), %rax");
+                    self.ld_to_slot(old);
+                    self.emit(format_args!("  fldt {}(%rbp)", old));
+                    self.w("  fld1");
+                    if *inc {
+                        self.w("  faddp");
+                    } else {
+                        self.w("  fsubrp");
+                    }
+                    self.pop("%rdi");
+                    self.w("  fstpt (%rdi)");
+                    if *prefix {
+                        self.w("  mov %rdi, %rax");
+                    } else {
+                        self.emit(format_args!("  lea {}(%rbp), %rax", old));
+                    }
+                    return Ok(());
+                }
                 if e.ty.is_float() {
                     // ++/-- on double: treat as ±1.0.
                     self.gen_addr(e)?;
@@ -1383,6 +1654,9 @@ impl Codegen {
                 }
             }
             NodeKind::Bin { op, lhs, rhs } => {
+                if lhs.ty.is_long_double() || rhs.ty.is_long_double() {
+                    return self.gen_bin_ld(op, lhs, rhs);
+                }
                 if lhs.ty.is_float() || rhs.ty.is_float() {
                     self.gen_expr(lhs)?;
                     self.push_xmm();
@@ -1529,7 +1803,7 @@ impl Codegen {
                 ret,
                 variadic,
             } => {
-                let has_sret = ret.is_aggregate();
+                let has_sret = ret.is_byref();
                 let n = args.len();
                 let arg_tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
                 let mut all_tys: Vec<Ty> = Vec::new();
@@ -1635,7 +1909,7 @@ impl Codegen {
                         return Ok(());
                     }
                 }
-                let has_sret = ret.is_aggregate();
+                let has_sret = ret.is_byref();
                 let n = args.len();
                 let arg_tys: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
                 let mut all_tys: Vec<Ty> = Vec::new();
@@ -1931,6 +2205,13 @@ impl Codegen {
     }
 
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        // Long double temporaries never outlive the statement that produced
+        // them, so the slot area is recycled here.
+        self.ld_next = 0;
+        self.gen_stmt_inner(s)
+    }
+
+    fn gen_stmt_inner(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Label(name) => {
                 let l = format!(".L.u.{}.{}", self.ret_label, name);
@@ -1961,7 +2242,7 @@ impl Codegen {
                 if let Some(e) = v {
                     self.gen_expr(e)?;
                     let rt = self.cur_ret.clone();
-                    if rt.is_aggregate() {
+                    if rt.is_byref() {
                         // Copy the value into the caller supplied destination
                         // and hand that address back in rax
                         let size = size_of(&rt);
@@ -1971,7 +2252,10 @@ impl Codegen {
                         self.emit(format_args!("  mov ${}, %rcx", size));
                         self.w("  rep movsb");
                         self.emit(format_args!("  mov {}(%rbp), %rax", slot));
-                    } else if rt.is_float() != e.ty.is_float() {
+                    } else if rt.is_float() != e.ty.is_float()
+                        || rt.is_long_double()
+                        || e.ty.is_long_double()
+                    {
                         self.cast_to(&rt, &e.ty)?;
                     } else if let Some(bw) = rt.bitint_width() {
                         // Returning into `_BitInt(N)` wraps the value to N bits.

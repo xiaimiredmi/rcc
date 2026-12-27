@@ -221,7 +221,7 @@ pub struct Program {
 fn walk_node(n: &Node, out: &mut Vec<usize>) {
     match &n.kind {
         NodeKind::Call { args, ret, .. } => {
-            if ret.is_aggregate() {
+            if ret.is_byref() {
                 out.push(crate::types::size_of(ret));
             }
             for a in args {
@@ -229,7 +229,7 @@ fn walk_node(n: &Node, out: &mut Vec<usize>) {
             }
         }
         NodeKind::CallInd { callee, args, ret, .. } => {
-            if ret.is_aggregate() {
+            if ret.is_byref() {
                 out.push(crate::types::size_of(ret));
             }
             walk_node(callee, out);

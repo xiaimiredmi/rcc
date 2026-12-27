@@ -91,6 +91,8 @@ enum Op {
     Imm(i64),
     Mem(Mem),
     Label(String),
+    /// x87 stack slot: %st, %st(0) .. %st(7)
+    St(u8),
 }
 
 struct FixInfo {
@@ -255,11 +257,26 @@ fn parse_op(s: &str, line: usize) -> Result<Op, String> {
             None => Err(format!("line {}: bad immediate '{}'", line, t)),
         };
     }
-    if t.starts_with('%') && !t.contains('(') {
+    // x87 stack reference: %st or %st(n)
+    if let Some(rest) = t.strip_prefix("%st") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Ok(Op::St(0));
+        }
+        if let Some(num) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            if let Ok(k) = num.trim().parse::<u8>() {
+                if k < 8 {
+                    return Ok(Op::St(k));
+                }
+            }
+        }
+        return Err(format!("line {}: bad x87 register '{}'", line, t));
+    }    if t.starts_with('%') && !t.contains('(') {
         let (n, sz) =
             reg_of(t).ok_or_else(|| format!("line {}: unknown register '{}'", line, t))?;
         return Ok(Op::Reg(n, sz));
     }
+
     if let Some(p) = t.find('(') {
         let pre = t[..p].trim();
         let inner = t[p + 1..]
@@ -786,6 +803,97 @@ impl St {
 
     /// SSE2 subset: only serves double (xmm0/xmm1) and movq between xmm and general-purpose registers.
     /// Returns Ok(true) when this instruction has been handled.
+    /// x87 instructions used by the 80-bit `long double` codegen. Returns
+    /// false when the mnemonic is not one of them so the caller can fall
+    /// through to the integer and SSE tables.
+    fn x87(&mut self, mn: &str, ops: &[Op]) -> Result<bool, String> {
+        match (mn, ops.len()) {
+            ("fld1", 0) => {
+                self.push_bytes(&[0xD9, 0xE8], None);
+                return Ok(true);
+            }
+            ("fldz", 0) => {
+                self.push_bytes(&[0xD9, 0xEE], None);
+                return Ok(true);
+            }
+            ("fchs", 0) => {
+                self.push_bytes(&[0xD9, 0xE0], None);
+                return Ok(true);
+            }
+            // Arithmetic in the st(1) = st(1) op st(0) direction, then pop.
+            ("faddp", 0) => {
+                self.push_bytes(&[0xDE, 0xC1], None);
+                return Ok(true);
+            }
+            // AT&T reverses sub and div: `fsubp` is st(1) = st(0) - st(1) and
+            // `fsubrp` is st(1) = st(1) - st(0), the same convention gas and
+            // every gcc x87 sequence use.
+            ("fsubp", 0) => {
+                self.push_bytes(&[0xDE, 0xE1], None);
+                return Ok(true);
+            }
+            ("fsubrp", 0) => {
+                self.push_bytes(&[0xDE, 0xE9], None);
+                return Ok(true);
+            }
+            ("fmulp", 0) => {
+                self.push_bytes(&[0xDE, 0xC9], None);
+                return Ok(true);
+            }
+            ("fdivp", 0) => {
+                self.push_bytes(&[0xDE, 0xF1], None);
+                return Ok(true);
+            }
+            ("fdivrp", 0) => {
+                self.push_bytes(&[0xDE, 0xF9], None);
+                return Ok(true);
+            }
+            ("fadd", 2) => {
+                if let (Op::St(0), Op::St(0)) = (&ops[0], &ops[1]) {
+                    self.push_bytes(&[0xD8, 0xC0], None);
+                    return Ok(true);
+                }
+                return Err(format!("line {}: fadd only supports %st, %st", self.line));
+            }
+            ("fucomip", 2) => {
+                if let (Op::St(1), Op::St(0)) = (&ops[0], &ops[1]) {
+                    self.push_bytes(&[0xDF, 0xE9], None);
+                    return Ok(true);
+                }
+                return Err(format!(
+                    "line {}: fucomip only supports %st(1), %st",
+                    self.line
+                ));
+            }
+            ("fstp", 1) => {
+                if let Op::St(0) = &ops[0] {
+                    self.push_bytes(&[0xDD, 0xD8], None);
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+        let (opc, ext): (u8, u8) = match mn {
+            "fldt" => (0xDB, 5),
+            "fstpt" => (0xDB, 7),
+            "fldl" => (0xDD, 0),
+            "fstpl" => (0xDD, 3),
+            "fildq" => (0xDF, 5),
+            "fisttpll" | "fisttpq" => (0xDD, 1),
+            _ => return Ok(false),
+        };
+        if ops.len() != 1 {
+            return Err(format!("line {}: {} needs one operand", self.line, mn));
+        }
+        match &ops[0] {
+            Op::Mem(_) => {
+                self.enc(0, &[opc], ext, &ops[0])?;
+                Ok(true)
+            }
+            _ => Err(format!("line {}: {} needs a memory operand", self.line, mn)),
+        }
+    }
+
     fn sse(&mut self, mn: &str, ops: &[Op]) -> Result<bool, String> {
         let is_xmm = |o: &Op| matches!(o, Op::Reg(_, 16));
         let need2 = |ops: &[Op]| -> Result<(), String> {
@@ -998,6 +1106,10 @@ impl St {
         }
 
         let ops = split_ops(rest, self.line)?;
+
+        if self.x87(&mn, &ops)? {
+            return Ok(());
+        }
 
         if self.sse(&mn, &ops)? {
             return Ok(());

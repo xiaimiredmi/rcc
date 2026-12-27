@@ -112,6 +112,10 @@ pub enum Ty {
     Func(Rc<FuncTy>),
     /// Double-precision floating point (float is also treated as double)
     Double,
+    /// 80-bit x87 extended precision (long double on x86-64 System V).
+    /// Stored as 16 bytes with 16-byte alignment; values live in memory and
+    /// only reach the x87 stack while an operation is running.
+    LongDouble,
     /// Signed 128-bit integer (__int128 / __int128_t), two 64-bit halves.
     Int128,
     /// Unsigned 128-bit integer (unsigned __int128 / __uint128_t).
@@ -214,6 +218,50 @@ pub fn ptr_size() -> usize {
     PTR_SIZE.load(Ordering::Relaxed)
 }
 
+/// Encode a double as the 80-bit x87 extended form used by `long double` on
+/// x86-64 System V: an 8-byte mantissa with an explicit integer bit, then a
+/// 2-byte sign/exponent word, zero filled to the 16-byte object size.
+pub fn f64_to_x87(v: f64) -> [u8; 16] {
+    let bits = v.to_bits();
+    let sign = (bits >> 63) & 1;
+    let mut exp = ((bits >> 52) & 0x7ff) as i64;
+    let mut frac = bits & 0x000f_ffff_ffff_ffff;
+    let mut mant: u64;
+    if exp == 0x7ff {
+        // Infinity or NaN: an explicit integer bit marks both, and the quiet
+        // bit is set so the value stays a NaN.
+        exp = 0x7fff;
+        mant = if frac == 0 {
+            0x8000_0000_0000_0000
+        } else {
+            0xc000_0000_0000_0000 | (frac << 11)
+        };
+    } else if exp == 0 {
+        if frac == 0 {
+            exp = 0;
+            mant = 0;
+        } else {
+            // Subnormal double: normalize it into the x87 range.
+            let mut e = -1022i64;
+            while frac & 0x0010_0000_0000_0000 == 0 {
+                frac <<= 1;
+                e -= 1;
+            }
+            frac &= 0x000f_ffff_ffff_ffff;
+            exp = e + 16383;
+            mant = 0x8000_0000_0000_0000 | (frac << 11);
+        }
+    } else {
+        exp = exp - 1023 + 16383;
+        mant = 0x8000_0000_0000_0000 | (frac << 11);
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&mant.to_le_bytes());
+    let se = ((sign as u16) << 15) | (exp as u16 & 0x7fff);
+    out[8..10].copy_from_slice(&se.to_le_bytes());
+    out
+}
+
 pub fn size_of(t: &Ty) -> usize {
     match t {
         Ty::Void => 1,
@@ -226,6 +274,7 @@ pub fn size_of(t: &Ty) -> usize {
         Ty::Struct(s) | Ty::Union(s) => *s.size.borrow(),
         Ty::Func(_) => ptr_size(),
         Ty::Double => 8,
+        Ty::LongDouble => 16,
         Ty::Int128 | Ty::Unsigned128 => 16,
         Ty::BitInt(n) => bitint_storage(*n),
         Ty::Unsigned(t) => size_of(t),
@@ -241,6 +290,7 @@ pub fn align_of(t: &Ty) -> usize {
         Ty::Short => 2,
         Ty::Int => 4,
         Ty::Double => 8,
+        Ty::LongDouble => 16,
         Ty::Int128 | Ty::Unsigned128 => 16,
         Ty::BitInt(n) => bitint_storage(*n),
         Ty::Unsigned(t) => align_of(t),
@@ -283,14 +333,25 @@ impl Ty {
     pub fn is_float(&self) -> bool {
         matches!(self, Ty::Double)
     }
+    /// 80-bit x87 `long double`; kept apart from `is_float` because the value
+    /// model is memory based rather than an xmm register.
+    pub fn is_long_double(&self) -> bool {
+        matches!(self, Ty::LongDouble)
+    }
     pub fn is_arith(&self) -> bool {
-        self.is_integer() || self.is_float()
+        self.is_integer() || self.is_float() || self.is_long_double()
     }
     pub fn is_array(&self) -> bool {
         matches!(self, Ty::Array(..))
     }
     pub fn is_aggregate(&self) -> bool {
         matches!(self, Ty::Struct(_) | Ty::Union(_))
+    }
+    /// Types whose expression value is the address of the object rather than a
+    /// register: structures, unions and 80-bit `long double`. Arguments and
+    /// return values of these travel through a pointer in %rax.
+    pub fn is_byref(&self) -> bool {
+        self.is_aggregate() || self.is_long_double()
     }
     pub fn is_scalar(&self) -> bool {
         self.is_integer() || self.is_ptr()
@@ -324,6 +385,7 @@ impl Ty {
             Ty::Union(s) => format!("union {}", s.tag),
             Ty::Func(f) => format!("{}()", f.ret.describe()),
             Ty::Double => "double".into(),
+            Ty::LongDouble => "long double".into(),
             Ty::Int128 => "__int128".into(),
             Ty::Unsigned128 => "unsigned __int128".into(),
             Ty::BitInt(n) => format!("_BitInt({})", n),

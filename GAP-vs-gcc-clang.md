@@ -67,7 +67,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - Supported: aligned and packed (which really affect layout), statement expressions, `typeof`, case ranges, `##` pasting, `__builtin_expect/constant_p/choose_expr/types_compatible_p/offsetof/memcpy/memset/memcmp`, and `__attribute__` parsing in every position
 
 **Type model limits**
-- `long double` equals `double`, `sizeof(long double) == 8` where x86-64 GCC reports 16 [measured]; the parser warns at parse time rather than staying silent
+- `long double` is a true 80-bit x87 value (16 bytes) on x86-64 System V and matches gcc bit for bit through arithmetic, comparisons and conversions [measured: `tests/t101_long_double.c`]. On Win64, i386/win32, aarch64 and armv7 it stays a `double` alias with a parse-time warning
+- `long double` limits on x86-64: arguments and return values travel as a pointer to a 16-byte copy (the private struct convention), so they do not interoperate with gcc-built objects; a floating literal is rounded to double before conversion, so bits past 53 of a literal are zero; `%Lf` narrows to double when printing [doc + measured]
 - `_Float128` / `__float128`: absent
 - Bit-fields wider than their base type are rejected instead of truncated [doc]
 - `__int128`: complete on x64 only; Win64 128-bit division is unmapped; i386/a64/armv7/win32 recognise the type but emit no code [doc + audit]
@@ -78,7 +79,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - **Structs passed and returned by value use a private convention**: the caller passes a pointer to a copy and the callee copies it into its own frame. Self-consistent, but **passing a struct to a system library function will be wrong** because SysV, AAPCS and Win64 all do something else [doc]
 - **va_list is not the real ABI**: only a "pointer on the stack" model, with no SysV register save area and no Win64 shadow space. A variadic function of your own called from outside code reads the wrong arguments, and `printf` is rcc's own implementation, not glibc [doc + audit]
 - **setjmp/longjmp unusable**: the x64 stub restoring a frame faults with SIGSEGV, and non-SysV backends emit no symbols at all [doc]
-- `long double` ABI incompatible
+- `long double` ABI incompatible: the value is correct inside rcc code, but it crosses a call boundary as a pointer rather than in the x87 MEMORY class gcc uses
+- x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly; %Lf through glibc printf still differs because of the pointer call boundary
 - Bit-field ABI details not fully aligned with GCC
 - No TLS relocation, no weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol)
 - Consequence of mixed linking: an rcc `.o` links fine under gcc (good), but not the other way round (see section 4)
@@ -177,4 +179,4 @@ used to take the wrong branch. That was the single largest cause of "does not co
 8. `_Generic`, `_Thread_local`, C23 `bool`/`nullptr`/`_Alignas`
 9. DWARF debug information
 10. setjmp/longjmp
-11. `long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting
+11. ~~`long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting~~ landed on x86-64 System V; the MEMORY-class call boundary and full-precision `%Lf` output remain open

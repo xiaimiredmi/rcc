@@ -415,6 +415,9 @@ impl CodegenArm {
             Ty::Double => {
                 self.e.vldr_f64(D0, R0, 0);
             }
+            Ty::LongDouble => {
+                return Err("long double is not implemented for this target".to_string())
+            }
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.e.ldrb_ri(R0, R0, 0),
                 Ty::Short => self.e.ldrh_ri(R0, R0, 0),
@@ -437,6 +440,9 @@ impl CodegenArm {
             Ty::Long | Ty::Ptr(_) => self.e.str_ri(R0, R1, 0),
             Ty::Double => {
                 self.e.vstr_f64(D0, R1, 0);
+            }
+            Ty::LongDouble => {
+                return Err("long double is not implemented for this target".to_string())
             }
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.e.strb_ri(R0, R1, 0),

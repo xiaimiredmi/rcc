@@ -68,7 +68,7 @@ Reference compiler: Ubuntu 26.04 `gcc 15.2.0 -std=c23`. Regression host: Ubuntu 
 
 | Feature | Status | Note |
 |---|---|---|
-| `long double` as x86-64 80-bit x87 (`sizeof==16`) | PART | currently an alias for double (8 bytes); never silent, the parser warns `long double is treated as double; 80-bit x87 is not implemented` |
+| `long double` as x86-64 80-bit x87 (`sizeof==16`) | PASS | real 80-bit values on x86-64 System V: x87 add/sub/mul/div, comparisons, negation, `++`/`--`, casts in both directions, 16-byte objects in locals, globals, arrays, struct and union members, by-pointer parameters and returns, `L` suffixed literals and `%Lf`/`%Le`/`%Lg`; `tests/t101_long_double.c` matches gcc 15 line by line, including the low mantissa byte of `1.0L/3.0L`. Other targets keep the documented `double` alias with a parse-time warning |
 | `long` under the Windows LLP64 model | PASS | on Win64/Win32 `long` is 4 bytes while `long long`, `size_t`, `ptrdiff_t`, `intptr_t`, `uintptr_t`, `int64_t` and `uint64_t` stay 8 bytes; `tests/t100_llp64.c` pins sizes, offsets, wrapping, negative division and vararg printing against the reference compiler |
 | `_Float128` / `_Decimal32/64/128` / `_Float16/32/64` | BLOCK | explicit E0400 diagnostic (`unsupported type: '_Float128' is not implemented`), `tests/c23/neg_float128.c` |
 | Bit-field layout matching GCC | PART | mostly aligned, over-wide bit-fields still need checking |
@@ -112,8 +112,13 @@ Reference compiler: Ubuntu 26.04 `gcc 15.2.0 -std=c23`. Regression host: Ubuntu 
 21. `_Generic` selection expressions (`t84`).
 22. Fixed the `for /r` enumeration bug in the Windows one-click self-check script, which could pick up `include\rcc.exe`.
 23. Windows LLP64 data model for `long`, with 64-bit vararg slot widening and a dedicated regression (`tests/t100_llp64.c`).
+24. `long double` as real 80-bit x87 on x86-64 System V: `Ty::LongDouble`, a memory value model with a 16-byte frame temporary area, x87 arithmetic and comparisons, `fisttpll`/`fildq`/`fstpl` conversions, `L` literals, 80-bit global initializers, and `%Lf` support in the built-in printf (`tests/t101_long_double.c`).
+25. The test driver builds its gcc reference with `-Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -lm`, so gcc 14 and later keep accepting the reference sources instead of failing the gate.
+26. The x87 text mnemonics follow the AT&T convention gas uses, where `fsubp` and `fdivp` are the reversed forms: rcc emits `fsubrp`/`fdivrp` for `lhs - rhs` and `lhs / rhs`, so a `-S` file assembled by real gas produces the same numbers as rcc's own assembler (`ldenc.c` probe: add/sub/mul/div, comparisons, casts, `++`, `-=` all agree with gcc).
 
 ## Known differences, with evidence
 
 - `__TIME__`: rcc reports UTC where gcc reports local time; the format matches and `__DATE__` agrees with gcc.
-- `long double` is still a double with a parse-time warning; 80-bit x87 needs its own work item.
+- `long double` is a true 80-bit x87 value on x86-64 System V only. The documented limits are: the value crosses an rcc-internal call boundary as a pointer to a 16-byte copy (the same private convention structs use), so a `long double` argument or return value is not interchangeable with gcc-compiled code; a floating literal is parsed as a double first, so digits beyond the 53rd mantissa bit of a literal are zero while every later arithmetic step is carried at 80 bits; and `%Lf` narrows the value to double before formatting, so printed digits stop at double precision although the stored value keeps all 64 mantissa bits.
+- Other targets (Win64, i386/win32, aarch64, armv7) keep `long double` as a `double` alias, which is what the Win64 and i386 ABIs define, and the parser says so once per translation unit.
+- An rcc `.s` file assembled with real gas and linked against glibc still disagrees on `%Lf`, because glibc expects a `long double` vararg on the stack while rcc hands over a 16-byte pointer; the same program built end to end by rcc prints correctly through its own printf.

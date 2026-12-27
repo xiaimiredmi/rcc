@@ -55,7 +55,7 @@ if False:
 
 # negative gate: constructs blocked by an explicit diagnostic must fail to compile with that English diagnostic
 NEG_CASES = [
-    ("neg_bitint", "unsupported type: _BitInt"),
+    ("neg_bitint", "unsupported type: _BitInt(N) with N > 64"),
     ("neg_constexpr_fn", "constexpr requires an initialized data declaration"),
     ("neg_empty_extra", "too many arguments"),
     ("neg_float128", "unsupported type: '_Float128'"),
@@ -129,7 +129,10 @@ def one(src, tag):
     rc, so, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -161,7 +164,9 @@ def c23_one(src):
     rc, so, se = run([RCC] + EXTRA + ["--std=c23", "-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC,
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src])
     if gc != 0:
         return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -211,7 +216,9 @@ def run_t98(src):
         return (name, False, "rcc still warns unused for [[maybe_unused]]:\n" + se.strip()[:400])
     if "control reaches end" in se:
         return (name, False, "rcc still reports control reaches end for unreachable():\n" + se.strip()[:400])
-    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC,
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src])
     if gc != 0:
         return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -233,7 +240,9 @@ def run_t100(src):
         return (name, False, "rcc compile failed: " + se.strip()[:600])
     if "nodiscard" not in se.lower():
         return (name, False, "rcc does not warn about a discarded [[nodiscard]] result:\n" + se.strip()[:400])
-    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC,
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src])
     if gc != 0:
         return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -312,7 +321,10 @@ def run_t52(src):
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
 
@@ -344,7 +356,10 @@ def run_t50(src):
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -376,7 +391,10 @@ def run_t55(src):
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "gcc reference compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -407,7 +425,10 @@ def run_t54(src):
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
@@ -477,7 +498,10 @@ def run_t53(src):
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
         return (name, False, "rcc compile failed: " + se.strip()[:600])
-    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC,
+             "-Wno-error=implicit-function-declaration",
+             "-Wno-error=incompatible-pointer-types",
+             "-o", gbin, src, "-lm"])
     if gc != 0:
         return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
 

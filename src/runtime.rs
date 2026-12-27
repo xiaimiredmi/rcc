@@ -1401,6 +1401,10 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
             lng = 1;
             fmt = fmt + 1;
         }
+        if (*fmt == 'L') {
+            lng = 2;
+            fmt = fmt + 1;
+        }
         while (*fmt == 'h' || *fmt == 'z') fmt = fmt + 1;
         conv = *fmt;
         if (conv == 0) break;
@@ -1411,6 +1415,25 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
         // not consume an integer argument slot
         if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double dv = 0.0;
+            if (lng == 2) {
+                /* A long double argument arrives as the address of a 16-byte
+                   object and is narrowed to double for the conversion. */
+#ifdef __RCC_I386__
+                dv = __rcci_d();
+#else
+#ifdef __RCC_WIN64__
+                __rcc_argd(pi, &dv);
+                pi = pi + 1;
+#else
+                {
+                    long double *lp;
+                    lp = (long double *)__rcc_arg(ai);
+                    ai = ai + 1;
+                    dv = (double)*lp;
+                }
+#endif
+#endif
+            } else {
 #ifdef __RCC_WIN64__
             __rcc_argd(pi, &dv);
             pi = pi + 1;
@@ -1418,6 +1441,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
             __rcc_argd(fi, &dv);
             fi = fi + 1;
 #endif
+            }
             if (!has_prec) prec = 6;
             if (conv == 'e' || conv == 'E') {
                 pos = __fmt_exp(buf, cap, pos, &dv, prec, w, zf, lj, conv == 'E', plus);
