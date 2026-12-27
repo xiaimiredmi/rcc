@@ -539,10 +539,22 @@ impl Codegen {
                         Ty::Char => self.emit(format_args!("  movb %al, {}(%rbp)", off)),
                         Ty::Short => self.emit(format_args!("  movw %ax, {}(%rbp)", off)),
                         Ty::Int => self.emit(format_args!("  movl %eax, {}(%rbp)", off)),
+                        Ty::BitInt(n) => match bitint_storage(*n) {
+                            1 => self.emit(format_args!("  movb %al, {}(%rbp)", off)),
+                            2 => self.emit(format_args!("  movw %ax, {}(%rbp)", off)),
+                            4 => self.emit(format_args!("  movl %eax, {}(%rbp)", off)),
+                            _ => self.emit(format_args!("  movq %rax, {}(%rbp)", off)),
+                        },
                         Ty::Unsigned(t) => match &**t {
                             Ty::Char => self.emit(format_args!("  movb %al, {}(%rbp)", off)),
                             Ty::Short => self.emit(format_args!("  movw %ax, {}(%rbp)", off)),
                             Ty::Int => self.emit(format_args!("  movl %eax, {}(%rbp)", off)),
+                            Ty::BitInt(n) => match bitint_storage(*n) {
+                                1 => self.emit(format_args!("  movb %al, {}(%rbp)", off)),
+                                2 => self.emit(format_args!("  movw %ax, {}(%rbp)", off)),
+                                4 => self.emit(format_args!("  movl %eax, {}(%rbp)", off)),
+                                _ => self.emit(format_args!("  movq %rax, {}(%rbp)", off)),
+                            },
                             _ => self.emit(format_args!("  movq %rax, {}(%rbp)", off)),
                         },
                         Ty::Long | Ty::Ptr(_) => {
@@ -630,8 +642,8 @@ impl Codegen {
             Ty::Long | Ty::Ptr(_) => self.w("  mov (%rax), %rax"),
             Ty::Double => self.w("  movsd (%rax), %xmm0"),
             Ty::BitInt(n) => match bitint_storage(*n) {
-                1 => self.w("  movsbl (%rax), %eax"),
-                2 => self.w("  movswl (%rax), %eax"),
+                1 => self.w("  movsbq (%rax), %rax"),
+                2 => self.w("  movswq (%rax), %rax"),
                 4 => self.w("  movslq (%rax), %rax"),
                 _ => self.w("  mov (%rax), %rax"),
             },
@@ -1931,6 +1943,9 @@ impl Codegen {
                         self.emit(format_args!("  mov {}(%rbp), %rax", slot));
                     } else if rt.is_float() != e.ty.is_float() {
                         self.cast_to(&rt, &e.ty)?;
+                    } else if let Some(bw) = rt.bitint_width() {
+                        // Returning into `_BitInt(N)` wraps the value to N bits.
+                        self.trunc_bitint(bw, !rt.is_unsigned());
                     }
                 }
                 let l = self.ret_label.clone();

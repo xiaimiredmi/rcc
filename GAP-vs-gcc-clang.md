@@ -51,7 +51,8 @@
 - `typeof_unqual`：按 `typeof` 别名解析；rcc 不建模 qualifier，故天然去限定（`const` 全局不追踪的差异另记）[实测]
 - `#embed`：无
 - `[[attribute]]` 标准属性语法：1.4.8 语法接受（声明前/尾随/语句位置）；`[[deprecated]]` 使用点警告；`[[noreturn]]` 调用作为终止语句抑制返回警告；`[[maybe_unused]]` 抑制 `-Wall` 未使用变量警告 [实测]
-- `_BitInt(N)`：无，1.4.8 起给显式 E0400 诊断阻断（`unsupported type: _BitInt(N)`），不再静默 [实测]
+- `_BitInt(N)`，N ≤ 64：已实现（x86-64），存储按 N 向上取整到 1/2/4/8 字节，每次运算按 N 位回绕；局部变量、全局变量、结构体/联合成员、数组、函数参数与返回值全覆盖，`tests/c23/bitint_t3.c` 与 clang 18 `-std=c23` 逐行一致 [实测]
+- `_BitInt(N)`，N > 64：显式 E0400 阻断（`N > 64 is not implemented in this build`）。后端只有一个 64 位 limb，按 64 位算会静默回绕，所以选择拒绝而不是算错 [实测]
 - `static_assert` 关键字形式：已支持（`_Static_assert` 与 `static_assert` 均可）
 - `0b1010` 二进制字面量、`1'000` 数字分隔符：1.4.8 已支持（词法层，含浮点分隔符）[实测]
 - `<stdbit.h>`：已实现

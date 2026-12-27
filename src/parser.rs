@@ -743,6 +743,14 @@ impl Parser {
                     if n < 1 || n > 128 {
                         return Err(self.err("_BitInt width must be between 1 and 128"));
                     }
+                    if n > 64 {
+                        // Rejected rather than mis-compiled: the x86-64 backend
+                        // carries a single 64-bit limb, so a wider value would
+                        // silently wrap at the wrong boundary.
+                        return Err(self.err(
+                            "unsupported type: _BitInt(N) with N > 64 is not implemented in this build",
+                        ));
+                    }
                     base = Some(Ty::BitInt(n as u32));
                 }
                 "_Thread_local" | "__thread" => {
@@ -1593,8 +1601,20 @@ impl Parser {
                         .push((off, InitItem::Bytes(d.to_bits().to_le_bytes().to_vec())));
                     return Ok(());
                 }
-                let v = const_eval(&e)
+                let mut v = const_eval(&e)
                     .ok_or_else(|| self.err("global initializer must be a constant expression"))?;
+                // A `_BitInt(N)` initializer is the value wrapped to N bits; the
+                // stored bytes must therefore carry that signed/unsigned pattern.
+                if let Some(bw) = ty.bitint_width() {
+                    if bw < 64 {
+                        let shift = 64 - bw;
+                        v = if ty.is_unsigned() {
+                            v & ((1i64 << bw) - 1)
+                        } else {
+                            (v << shift) >> shift
+                        };
+                    }
+                }
                 let sz = size_of(ty);
                 let mut data = vec![0u8; sz];
                 for k in 0..sz {
@@ -2606,6 +2626,9 @@ impl Parser {
         };
         let ty = match op {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le => Ty::Int,
+            // clang keeps the promoted-left-operand type for shifts, and does not
+            // promote `_BitInt(N)` to int there: `(_BitInt(7))1 << 6` stays 7 bits.
+            BinOp::Shl | BinOp::Shr if lt.bitint_width().is_some() => lt.clone(),
             _ => ty,
         };
         Ok(self.mk(op, lhs, rhs, ty))
@@ -3327,7 +3350,9 @@ impl Parser {
                             let have = args[i].ty.clone();
                             let need_cast = want.is_int128()
                                 || have.is_int128()
-                                || want.is_float() != have.is_float();
+                                || want.is_float() != have.is_float()
+                                || want.bitint_width().is_some()
+                                || have.bitint_width().is_some();
                             if need_cast {
                                 args[i] = Node {
                                     kind: NodeKind::Cast(Box::new(args[i].clone())),
