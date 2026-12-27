@@ -68,7 +68,7 @@ Reference compiler: Ubuntu 26.04 `gcc 15.2.0 -std=c23`. Regression host: Ubuntu 
 
 | Feature | Status | Note |
 |---|---|---|
-| `long double` as x86-64 80-bit x87 (`sizeof==16`) | SILENT | currently an alias for double (8 bytes); not silent, the parser warns `long double is treated as double; 80-bit x87 is not implemented` |
+| `long double` as x86-64 80-bit x87 (`sizeof==16`) | PART | currently an alias for double (8 bytes); never silent, the parser warns `long double is treated as double; 80-bit x87 is not implemented` |
 | `long` under the Windows LLP64 model | PASS | on Win64/Win32 `long` is 4 bytes while `long long`, `size_t`, `ptrdiff_t`, `intptr_t`, `uintptr_t`, `int64_t` and `uint64_t` stay 8 bytes; `tests/t100_llp64.c` pins sizes, offsets, wrapping, negative division and vararg printing against the reference compiler |
 | `_Float128` / `_Decimal32/64/128` / `_Float16/32/64` | BLOCK | explicit E0400 diagnostic (`unsupported type: '_Float128' is not implemented`), `tests/c23/neg_float128.c` |
 | Bit-field layout matching GCC | PART | mostly aligned, over-wide bit-fields still need checking |
