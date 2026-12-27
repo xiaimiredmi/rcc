@@ -297,7 +297,7 @@ impl CodegenArm {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
         }
         ptypes.extend(f.params.iter().map(|p| p.1.clone()));
-        let plocs = plan_args(Abi::Arm7, &ptypes);
+        let plocs = plan_args(Abi::Arm7, &ptypes, false);
         if sret == 1 && f.ret_slot != 0 {
             self.e.local_addr(R12, f.ret_slot);
             match plocs[0] {

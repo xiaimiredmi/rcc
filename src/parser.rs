@@ -1714,7 +1714,7 @@ impl Parser {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
         }
         ptypes.extend(f.params.iter().cloned());
-        let plocs = plan_args(self.abi, &ptypes);
+        let plocs = plan_args(self.abi, &ptypes, false);
         let mut li = sret;
         for (i, ty) in f.params.iter().enumerate() {
             // Floating-point parameters use xmm/d registers, numbered independently from the integer registers; 128-bit takes two slots.

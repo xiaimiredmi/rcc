@@ -403,13 +403,22 @@ pub enum ArgLoc {
 
 /// Decide the landing spot of each argument/parameter according to the ABI.
 /// SysV and AAPCS64 use separate counters for integers and floats; Win64 allocates by "position".
-pub fn plan_args(abi: Abi, tys: &[Ty]) -> Vec<ArgLoc> {
+pub fn plan_args(abi: Abi, tys: &[Ty], ld_mem: bool) -> Vec<ArgLoc> {
     let mut out = Vec::with_capacity(tys.len());
     let (mut gp, mut fp, mut stk) = (0usize, 0usize, 0usize);
     let gp_max = abi.reg_args();
     let fp_max = abi.fp_args();
     for t in tys.iter() {
         let is_f = t.is_float();
+        // A variadic `long double` travels by value in two consecutive stack
+        // slots, the MEMORY class the platform ABI defines, so a system printf
+        // reads the 80-bit value where it expects it.
+        if ld_mem && t.is_long_double() {
+            out.push(ArgLoc::Stack(stk));
+            out.push(ArgLoc::Stack(stk + 1));
+            stk += 2;
+            continue;
+        }
         // A 128-bit value travels as two consecutive 64-bit stack slots
         // (low half then high half); the register pair ABI is not wired.
         if t.is_int128() {

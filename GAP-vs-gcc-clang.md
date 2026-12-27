@@ -68,7 +68,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 **Type model limits**
 - `long double` is a true 80-bit x87 value (16 bytes) on x86-64 System V and matches gcc bit for bit through arithmetic, comparisons and conversions [measured: `tests/t101_long_double.c`]. On Win64, i386/win32, aarch64 and armv7 it stays a `double` alias with a parse-time warning
-- `long double` limits on x86-64: arguments and return values travel as a pointer to a 16-byte copy (the private struct convention), so they do not interoperate with gcc-built objects; a floating literal is rounded to double before conversion, so bits past 53 of a literal are zero; `%Lf` narrows to double when printing [doc + measured]
+- `long double` limits on x86-64: a prototyped argument or a return value travels as a pointer to a 16-byte copy (the private struct convention), so it does not interoperate with gcc-built objects, while a variadic argument follows the System V MEMORY class and does; a floating literal is rounded to double before conversion, so bits past 53 of a literal are zero; the built-in printf narrows to double when printing, glibc printf does not [doc + measured]
 - `_Float128` / `__float128`: absent
 - Bit-fields wider than their base type are rejected instead of truncated [doc]
 - `__int128`: complete on x64 only; Win64 128-bit division is unmapped; i386/a64/armv7/win32 recognise the type but emit no code [doc + audit]
@@ -80,7 +80,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - **va_list is not the real ABI**: only a "pointer on the stack" model, with no SysV register save area and no Win64 shadow space. A variadic function of your own called from outside code reads the wrong arguments, and `printf` is rcc's own implementation, not glibc [doc + audit]
 - **setjmp/longjmp unusable**: the x64 stub restoring a frame faults with SIGSEGV, and non-SysV backends emit no symbols at all [doc]
 - `long double` ABI incompatible: the value is correct inside rcc code, but it crosses a call boundary as a pointer rather than in the x87 MEMORY class gcc uses
-- x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly; %Lf through glibc printf still differs because of the pointer call boundary
+- x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly, and %Lf printed through glibc printf by that path matches gcc as well
 - Bit-field ABI details not fully aligned with GCC
 - No TLS relocation, no weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol)
 - Consequence of mixed linking: an rcc `.o` links fine under gcc (good), but not the other way round (see section 4)
@@ -161,7 +161,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 ## 10. What already matches GCC (to avoid underestimating it)
 
 - Integer and floating-point code generation on all six backends with zero FAILs (x64 55, i386 45, a64 49, armv7 45, win64 49, win32 compile and link)
-- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 106 pass / 0 fail / 1 documented skip (long double %Lf through a system printf)
+- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 107 pass / 0 fail / 0 skip
 - Struct pass-by-value and return (private convention, functionally correct)
 - Designated initializers, statement expressions, `typeof`, case ranges, `##`, `_Static_assert`, `__attribute__((aligned/packed))`
 - The full x64 `__int128` set including division and modulo, two-slot returns and global initialization; t50 is 23/23 and matches gcc line by line
@@ -180,4 +180,4 @@ used to take the wrong branch. That was the single largest cause of "does not co
 8. `_Generic`, `_Thread_local`, C23 `bool`/`nullptr`/`_Alignas`
 9. DWARF debug information
 10. setjmp/longjmp
-11. ~~`long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting~~ landed on x86-64 System V; the MEMORY-class call boundary and full-precision `%Lf` output remain open
+11. ~~`long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting~~ landed on x86-64 System V, including the variadic MEMORY-class call boundary; a prototyped argument or return value still uses the private pointer convention

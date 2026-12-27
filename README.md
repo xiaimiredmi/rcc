@@ -466,7 +466,10 @@ These are known and tracked:
   a copy and the callee copies it into its own frame. This is correct for code
   compiled by rcc, but a structure passed to a function from a system library
   would not follow the platform ABI.
-* `long double` is treated as `double`.
+* `long double` is a real 80-bit x87 value on x86-64 System V, and a `double`
+  everywhere else. A prototyped argument or a return value uses the private
+  convention above, so it does not interoperate with a gcc-built object; a
+  variadic one follows the System V MEMORY class and does.
 * `setjmp`/`longjmp` is work in progress: the x86-64 stub is not running yet,
   and the pair is not part of the test suite. Threads and sockets are not in the
   bundled library.
@@ -477,7 +480,7 @@ These are known and tracked:
 ## Tests
 
 ```
-python3 tests/run_tests.py                             # x86-64 host, 54/54, 0 skipped
+python3 tests/run_tests.py                             # x86-64 host, 107/107, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
   python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \

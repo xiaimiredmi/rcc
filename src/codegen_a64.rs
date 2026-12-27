@@ -254,7 +254,7 @@ impl CodegenA64 {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
         }
         ptypes.extend(f.params.iter().map(|p| p.1.clone()));
-        let plocs = plan_args(Abi::A64, &ptypes);
+        let plocs = plan_args(Abi::A64, &ptypes, false);
         if sret == 1 && f.ret_slot != 0 {
             self.e.local_addr(X9, f.ret_slot);
             match plocs[0] {

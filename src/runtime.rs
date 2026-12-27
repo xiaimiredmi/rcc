@@ -1322,6 +1322,27 @@ static long __rcc_arg(int i) {
 
 // Win64: integers and floats share one argument position counter, and the
 // position number equals the register number
+// The saved integer registers and the stack arguments are two separate
+// cursors: a wide argument passed by value always goes to memory, while a later
+// integer still arrives in a register.
+#if !defined(__RCC_I386__) && !defined(__RCC_WIN64__)
+static int __rcc_gp_cur;
+static int __rcc_stk_cur;
+
+static long __rcc_argnext(void) {
+    if (__rcc_gp_cur < __rcc_nreg) return __rcc_regs[__rcc_gp_cur++];
+    return __rcc_stk[__rcc_stk_cur++];
+}
+
+// The two slots of a by-value wide argument sit next to each other on the
+// stack, the 80-bit value at the lower address.
+static long *__rcc_argmem(void) {
+    long *p = __rcc_stk + __rcc_stk_cur;
+    __rcc_stk_cur += 2;
+    return p;
+}
+#endif
+
 static long __rcc_argp(int i) {
     if (i - __rcc_rbase < __rcc_nreg) return __rcc_regs[i - __rcc_rbase];
     return __rcc_stk[i - __rcc_rbase - __rcc_nreg];
@@ -1332,6 +1353,10 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
     int ai = 0;
     int fi = 0;
     fi = __rcc_fi0;
+#if !defined(__RCC_I386__) && !defined(__RCC_WIN64__)
+    __rcc_gp_cur = 0;
+    __rcc_stk_cur = 0;
+#endif
 #ifdef __RCC_I386__
     __rcci_p = (char *)__rcc_stk;
 #endif
@@ -1416,8 +1441,8 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
         if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double dv = 0.0;
             if (lng == 2) {
-                /* A long double argument arrives as the address of a 16-byte
-                   object and is narrowed to double for the conversion. */
+                /* A long double argument arrives by value in two 16-byte slots
+                   and is narrowed to double for the conversion. */
 #ifdef __RCC_I386__
                 dv = __rcci_d();
 #else
@@ -1427,8 +1452,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
 #else
                 {
                     long double *lp;
-                    lp = (long double *)__rcc_arg(ai);
-                    ai = ai + 1;
+                    lp = __rcc_argmem();
                     dv = (double)*lp;
                 }
 #endif
@@ -1457,9 +1481,11 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
 #ifdef __RCC_WIN64__
         v = __rcc_argp(pi);
         pi = pi + 1;
-#else
+#elif defined(__RCC_I386__)
         v = __rcc_arg(ai);
         ai = ai + 1;
+#else
+        v = __rcc_argnext();
 #endif
 
         // Without the l modifier treat it as 32-bit, matching C int semantics

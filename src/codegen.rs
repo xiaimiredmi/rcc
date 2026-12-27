@@ -297,6 +297,16 @@ impl Codegen {
         self.depth += 1;
     }
 
+    /// Push a 16-byte long double by value: the low half first, so the
+    /// value lands in two stack slots in memory order.
+    fn push_ld(&mut self) {
+        self.w("  mov 0(%rax), %r10");
+        self.w("  push %r10");
+        self.w("  mov 8(%rax), %r10");
+        self.w("  push %r10");
+        self.depth += 2;
+    }
+
     /// Push a 128-bit pair: low half (%rax) then high half (%rdx).
     fn push128(&mut self) {
         self.w("  push %rax");
@@ -535,7 +545,7 @@ impl Codegen {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
         }
         ptypes.extend(f.params.iter().map(|p| p.1.clone()));
-        let locs = plan_args(self.abi, &ptypes);
+        let locs = plan_args(self.abi, &ptypes, false);
         let regs = self.arg_regs();
         if sret == 1 && f.ret_slot != 0 {
             match locs[0] {
@@ -1811,7 +1821,7 @@ impl Codegen {
                     all_tys.push(Ty::Ptr(Box::new(Ty::Void)));
                 }
                 all_tys.extend(arg_tys.iter().cloned());
-                let locs = plan_args(self.abi, &all_tys);
+                let locs = plan_args(self.abi, &all_tys, *variadic && self.abi == Abi::SysV);
                 let stack_args = locs
                     .iter()
                     .filter(|l| matches!(l, ArgLoc::Stack(_)))
@@ -1845,7 +1855,9 @@ impl Codegen {
                     if *variadic {
                         self.widen_vararg(&a.ty);
                     }
-                    if a.ty.is_float() {
+                    if *variadic && self.abi == Abi::SysV && a.ty.is_long_double() {
+                        self.push_ld();
+                    } else if a.ty.is_float() {
                         self.push_xmm();
                     } else if a.ty.is_int128() {
                         self.push128();
@@ -1917,7 +1929,7 @@ impl Codegen {
                     all_tys.push(Ty::Ptr(Box::new(Ty::Void)));
                 }
                 all_tys.extend(arg_tys.iter().cloned());
-                let locs = plan_args(self.abi, &all_tys);
+                let locs = plan_args(self.abi, &all_tys, *variadic && self.abi == Abi::SysV);
                 let stack_args = locs
                     .iter()
                     .filter(|l| matches!(l, ArgLoc::Stack(_)))
@@ -1938,7 +1950,9 @@ impl Codegen {
                     if *variadic {
                         self.widen_vararg(&a.ty);
                     }
-                    if a.ty.is_float() {
+                    if *variadic && self.abi == Abi::SysV && a.ty.is_long_double() {
+                        self.push_ld();
+                    } else if a.ty.is_float() {
                         self.push_xmm();
                     } else if a.ty.is_int128() {
                         self.push128();
