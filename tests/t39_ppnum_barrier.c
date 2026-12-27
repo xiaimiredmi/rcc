@@ -1,13 +1,13 @@
 #include <stdio.h>
 
-/* pp-number：预处理阶段 1s 是合法 pp-number，宏定义/拼接上下文必须接受，
-   不在定义期报非法后缀。 */
+/* pp-number: 1s is a valid pp-number at translation phase 3, so macro definitions
+   and token pasting must accept it and not report an invalid suffix. */
 #define SYNC_LEVEL_1() 1s
 #define CAT(a, b) a##b
 #define PASTE_SYNC() CAT(1, s)
 
-/* 内核内建在裸 gcc 下无定义，这里给本地桩供参照编译器链接；
-   rcc 分派把 __memory_barrier() 识别为内建编译器屏障（no-op，不生成指令）。 */
+/* Kernel builtins are undefined for the reference compiler, so provide local
+   stubs; rcc lowers __memory_barrier() to a compiler barrier that emits no code. */
 static void __memory_barrier(void) {}
 
 static void barrier(void) {

@@ -228,6 +228,30 @@ impl Codegen {
         Ok(())
     }
 
+    /// Win64 variadic slots are read back as 64-bit values, so integers
+    /// narrower than a slot must be widened here; MSVC callers pass them
+    /// sign- or zero-extended the same way.
+    fn widen_vararg(&mut self, ty: &Ty) {
+        if self.abi != Abi::Win64 || !ty.is_integer() || ty.bitint_width().is_some() {
+            return;
+        }
+        let size = size_of(ty);
+        if size >= 8 {
+            return;
+        }
+        let signed = !ty.is_unsigned() && !matches!(ty, Ty::Ptr(_));
+        let insn = match (size, signed) {
+            (1, true) => "  movsbq %al, %rax",
+            (2, true) => "  movswq %ax, %rax",
+            (4, true) => "  movslq %eax, %rax",
+            (1, false) => "  movzbl %al, %eax",
+            (2, false) => "  movzwl %ax, %eax",
+            (4, false) => "  movl %eax, %eax",
+            _ => return,
+        };
+        self.w(insn);
+    }
+
     fn w(&mut self, s: &str) {
         self.out.push_str(s);
         self.out.push('\n');
@@ -1544,6 +1568,9 @@ impl Codegen {
 
                 for a in args {
                     self.gen_expr(a)?;
+                    if *variadic {
+                        self.widen_vararg(&a.ty);
+                    }
                     if a.ty.is_float() {
                         self.push_xmm();
                     } else if a.ty.is_int128() {
@@ -1634,6 +1661,9 @@ impl Codegen {
 
                 for a in args {
                     self.gen_expr(a)?;
+                    if *variadic {
+                        self.widen_vararg(&a.ty);
+                    }
                     if a.ty.is_float() {
                         self.push_xmm();
                     } else if a.ty.is_int128() {

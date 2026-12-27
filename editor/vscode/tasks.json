@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "rcc: 编译当前文件",
+      "label": "rcc: compile current file",
       "type": "shell",
       "command": "rcc",
       "args": ["-o", "${fileDirname}/${fileBasenameNoExtension}.exe", "${file}"],
@@ -10,7 +10,7 @@
       "problemMatcher": ["$gcc"]
     },
     {
-      "label": "rcc: 编译并运行",
+      "label": "rcc: compile and run",
       "type": "shell",
       "command": "rcc",
       "args": ["-o", "${fileDirname}/${fileBasenameNoExtension}.exe", "${file}"],
@@ -18,7 +18,7 @@
       "problemMatcher": []
     },
     {
-      "label": "rcc: 生成汇编",
+      "label": "rcc: emit assembly",
       "type": "shell",
       "command": "rcc",
       "args": ["-S", "-o", "${fileDirname}/${fileBasenameNoExtension}.s", "${file}"],

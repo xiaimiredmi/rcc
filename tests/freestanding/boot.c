@@ -1,4 +1,4 @@
-/* 裸机测试：不链接 libc，只依赖自己的 _start */
+/* Freestanding test: no libc, only a local _start. */
 static int compute(int n) {
     int s = 0;
     int i;

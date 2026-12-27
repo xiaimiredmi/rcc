@@ -5,29 +5,29 @@ int main(void) {
     FILE *fd;
     char a[50];
 
-    printf("请输入要删除的文件：");
+    printf("file to delete: ");
     scanf("%49s", a);
 
     fd = fopen(a, "r");
     if (fd != NULL) {
         fclose(fd);
         if (remove(a) == 0) {
-            printf("删除成功\n");
+            printf("removed\n");
         } else {
-            printf("删除失败\n");
+            printf("remove failed\n");
         }
     } else {
-        printf("文件不存在，无法打开\n");
+        printf("no such file, cannot open\n");
         return 1;
     }
 
-    /* 再次验证：删除后该文件必须无法以读方式打开 */
+    /* Check again: after removal the file must not open for reading. */
     fd = fopen(a, "r");
     if (fd == NULL) {
-        printf("验证：文件已不存在\n");
+        printf("check: file is gone\n");
     } else {
         fclose(fd);
-        printf("验证：文件还在，删除未生效\n");
+        printf("check: file still present, remove did not take effect\n");
     }
 
     return 0;

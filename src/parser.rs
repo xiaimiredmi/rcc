@@ -71,6 +71,9 @@ pub struct Parser {
     locals_used: Vec<String>,
     cur_saw_return: bool,
     warned_long_double: bool,
+    /// Built-in runtime sources are compiled with pointer-sized `long` even on
+    /// LLP64 targets; only user translation units follow the target's `long`.
+    runtime_lp64: bool,
     scopes: Vec<HashMap<String, (i64, Ty)>>,
     /// block-scope `static` variables: source name -> private symbol
     static_scopes: Vec<HashMap<String, (String, Ty)>>,
@@ -250,6 +253,14 @@ fn stdio_header(name: &str) -> Option<&'static str> {    match name {
 }
 
 impl Parser {
+    /// Compile the built-in runtime (libc) with pointer-sized `long` even on
+    /// LLP64 targets. The runtime is internal and written against `long` being
+    /// pointer-sized; only user translation units follow the target ABI.
+    pub fn runtime_lp64(mut self) -> Self {
+        self.runtime_lp64 = true;
+        self
+    }
+
     pub fn new(toks: Vec<Token>, abi: Abi, std_c23: bool) -> Self {
         Parser {
             toks,
@@ -271,6 +282,7 @@ impl Parser {
             locals_used: Vec::new(),
             cur_saw_return: false,
             warned_long_double: false,
+            runtime_lp64: false,
             scopes: Vec::new(),
             static_scopes: Vec::new(),
             static_count: 0,
@@ -859,11 +871,27 @@ impl Parser {
 
         let ty = if let Some(b) = base {
             match b {
-                Ty::Int if n_long > 0 => Ty::Long,
+                // LLP64 (Windows): `long` is 32 bits and `long long` is 64 bits;
+                // everywhere else both are pointer-sized. `long` therefore maps to
+                // Ty::Int on Windows so sizeof/alignof/layout follow MSVC.
+                Ty::Int if n_long >= 2 => Ty::Long,
+                Ty::Int if n_long == 1 => {
+                    if matches!(self.abi, Abi::Win64 | Abi::Win32) && !self.runtime_lp64 {
+                        Ty::Int
+                    } else {
+                        Ty::Long
+                    }
+                }
                 other => other,
             }
-        } else if n_long > 0 {
+        } else if n_long >= 2 {
             Ty::Long
+        } else if n_long == 1 {
+            if matches!(self.abi, Abi::Win64 | Abi::Win32) && !self.runtime_lp64 {
+                Ty::Int
+            } else {
+                Ty::Long
+            }
         } else if is_short {
             Ty::Short
         } else {

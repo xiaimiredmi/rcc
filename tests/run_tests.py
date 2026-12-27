@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
-"""用 gcc 作为参照实现，逐个对比 rcc 编译产物和 gcc 编译产物的运行结果。"""
+"""Compare rcc output against a reference gcc build, one test at a time."""
 import os, subprocess, sys, glob, time, shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RCC = os.environ.get("RCC_BIN") or os.path.join(ROOT, "target", "debug", "rcc")
 INC = os.path.join(ROOT, "include")
-# RCC_TARGET=windows 走 PE32+ 后端，win32 走 PE32 后端；都用 wine 运行
+# RCC_TARGET=windows uses the PE32+ backend, win32 the PE32 backend; both run under wine
 TARGET = os.environ.get("RCC_TARGET", "")
 WIN = TARGET in ("windows", "win32")
 WIN32 = TARGET == "win32"
-# windows(64 位) 用 wine64；win32 用 32 位 wine，独立 wineprefix
+# windows (64-bit) uses wine64; win32 uses 32-bit wine with its own wineprefix
 if WIN32:
     WINE = os.environ.get("WINE_BIN", "/usr/lib/wine/wine")
     WINEPREFIX = os.environ.get("WINEPREFIX", os.path.expanduser("~/.wineprefix32"))
 else:
     WINE = os.environ.get("WINE_BIN", "/usr/lib/wine/wine64")
     WINEPREFIX = os.environ.get("WINEPREFIX", os.path.expanduser("~/.wineprefix"))
-# 交叉目标：RCC_RUNNER 指定执行器（如 qemu-aarch64-static / qemu-i386）
+# cross targets: RCC_RUNNER names the executor (qemu-aarch64-static / qemu-i386)
 RUNNER = [x for x in os.environ.get("RCC_RUNNER", "").split() if x]
 OPT = os.environ.get("RCC_OPT", "")
 EXTRA = (["--target=" + TARGET] if TARGET else []) + (["-O" + OPT] if OPT else [])
 
 
-# i386 / win32（ILP32）下 long/指针是 4 字节，和 64 位 gcc 参照物的输出天然不同：
-#   t07 打印 1234567890123（long 溢出）、t08 比对 sizeof、t10 依赖 64 位 long 的算术右移
-# 这类用例在 32 位目标上跳过（真要在 32 位上验，得用 gcc -m32 当参照）
+# On i386 / win32 (ILP32) long and pointers are 4 bytes, so output differs from a 64-bit gcc reference by construction:
+#   t07 prints 1234567890123 (long overflow), t08 compares sizeof, t10 relies on 64-bit long shifts
+# those cases are skipped on 32-bit targets (verify them there with gcc -m32 instead)
 ILP32_SKIP = {"t07_global", "t08_types", "t10_bits", "t55_layout",
               "t58_c23_nullptr", "t66_c23_nullptr_t", "t83_c23_stdckdint",
               } if (TARGET.startswith("i386") or WIN32 or TARGET.startswith("armv7")) else set()
@@ -36,7 +36,7 @@ ILP32_SKIP = {"t07_global", "t08_types", "t10_bits", "t55_layout",
 IS_NATIVE_X64 = not (WIN or TARGET)
 BLOCKED = set()
 INT128_SKIP = {"t50_int128"} if not IS_NATIVE_X64 else set()
-# inline asm codegen 仅 x64 单后端落地（rep;bsf/bsr 与内存位操作族）；其余后端 asm 仍吞括兜底，t46/t54 跳过
+# inline asm codegen exists only on the x64 backend (rep;bsf/bsr and memory bit ops); other backends swallow it, so t46/t54 skip
 ASM_SKIP = {"t46_asm_bitops", "t54_asm_membit"} if (WIN or TARGET) else set()
 # t56 divide-by-zero trap: the scalar guard is emitted only by the native x64
 # codegen and routes to the built-in runtime helper. Cross/PE targets skip.
@@ -49,11 +49,11 @@ X64_SYSV_SKIP = {"t59_c23_predef", "t78_c23_time", "t79_c23_stdio", "t91_c23_get
 # several integer args exceeds the backend's register budget.
 ARM7_FLOAT_SKIP = {"t85_c23_scanf"} if TARGET.startswith("armv7") else set()
 # i386 uses x87 now, so the floating point cases run there too
-# printf 的 %f 目前只在 x86-64 的 Unix 运行时有实现（crt 里保存 xmm0..7）
+# printf %f exists only in the x86-64 Unix runtime (crt saves xmm0..7)
 if False:
     ILP32_SKIP |= {"t25_printf_float"}
 
-# 负例门禁：显式诊断阻断的构造必须编译失败并给出对应英文诊断
+# negative gate: constructs blocked by an explicit diagnostic must fail to compile with that English diagnostic
 NEG_CASES = [
     ("neg_bitint", "unsupported type: _BitInt"),
     ("neg_constexpr_fn", "constexpr requires an initialized data declaration"),
@@ -102,7 +102,7 @@ def run(cmd, inp=None, cwd=None):
     return p.returncode, p.stdout, p.stderr
 
 def _wine_server_fault(rc, err):
-    # 只判定 wine 启动器连不上本地 wineserver（环境层抖动）；真实 PE 退出码不重试
+    # retry only when the wine launcher cannot reach the local wineserver; never retry a real PE exit code
     return WIN and rc == 1 and ("cannot connect" in err or "wine server" in err)
 
 def run_product(rbin):
@@ -114,7 +114,7 @@ def run_product(rbin):
         last = (rc, out, err)
         if not _wine_server_fault(rc, err):
             return rc, out, err
-        # 残留/僵死的 wineserver：结束它，下一次客户端会拉起全新服务端
+        # leftover or dead wineserver: kill it, the next client starts a fresh one
         try:
             subprocess.run(["wineserver", "-k"], env=WINE_ENV, timeout=10, capture_output=True)
         except Exception:
@@ -128,16 +128,16 @@ def one(src, tag):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, so, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败(测试本身有问题): " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
     return (name, True, "")
 
 def _probe_c23_std():
@@ -160,16 +160,16 @@ def c23_one(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, so, se = run([RCC] + EXTRA + ["--std=c23", "-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败(测试本身有问题): " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
     return (name, True, "")
 
 def run_t97(src):
@@ -181,20 +181,20 @@ def run_t97(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, so, se = run([RCC] + EXTRA + ["-g", "-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc -g 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc -g compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-g", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败(测试本身有问题): " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
     if not (WIN or TARGET):
         rc, so, se = run(["readelf", "-S", rbin])
         if rc != 0 or ".debug_line" not in so:
-            return (name, False, "rcc -g 二进制缺少 .debug_line 段:\n" + (so or se)[:400])
+            return (name, False, "rcc -g binary lacks a .debug_line section:\n" + (so or se)[:400])
     return (name, True, "")
 
 def run_t98(src):
@@ -206,20 +206,20 @@ def run_t98(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, so, se = run([RCC] + EXTRA + ["--std=c23", "-Wall", "-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     if "unused" in se.lower():
-        return (name, False, "rcc 对 [[maybe_unused]] 仍报 unused 警告:\n" + se.strip()[:400])
+        return (name, False, "rcc still warns unused for [[maybe_unused]]:\n" + se.strip()[:400])
     if "control reaches end" in se:
-        return (name, False, "rcc 对 unreachable() 仍报 control reaches end:\n" + se.strip()[:400])
+        return (name, False, "rcc still reports control reaches end for unreachable():\n" + se.strip()[:400])
     gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败(测试本身有问题): " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
     return (name, True, "")
 
 def run_t100(src):
@@ -230,18 +230,18 @@ def run_t100(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, so, se = run([RCC] + EXTRA + ["--std=c23", "-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     if "nodiscard" not in se.lower():
-        return (name, False, "rcc 对 [[nodiscard]] 丢弃返回值未警告:\n" + se.strip()[:400])
+        return (name, False, "rcc does not warn about a discarded [[nodiscard]] result:\n" + se.strip()[:400])
     gc, _, ge = run(["gcc", "-std=" + C23_STD, "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败(测试本身有问题): " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:400]}\n--- gcc ---\n{gso[:400]}")
     return (name, True, "")
 
 def multi(name, srcs, extra_rcc=None, extra_gcc=None):
@@ -249,14 +249,14 @@ def multi(name, srcs, extra_rcc=None, extra_gcc=None):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, _, se = run([RCC] + EXTRA + (extra_rcc or []) + ["-o", rbin] + srcs)
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC] + (extra_gcc or []) + ["-o", gbin] + srcs)
     if gc != 0:
-        return (name, False, "gcc 参照编译失败: " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, gse = run([gbin])
     if ra != ga or rso != gso:
-        return (name, False, f"结果不同: exit rcc={ra} gcc={ga}\nrcc out={rso[:400]}\ngcc out={gso[:400]}")
+        return (name, False, f"result differs: exit rcc={ra} gcc={ga}\nrcc out={rso[:400]}\ngcc out={gso[:400]}")
     return (name, True, "")
 
 def color_check():
@@ -311,10 +311,10 @@ def run_t52(src):
     gbin = os.path.join(gd, "a")
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败: " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
 
     if WIN:
         ra, rso, rse = run([WINE, rbin], inp=inp, cwd=rd)
@@ -322,15 +322,15 @@ def run_t52(src):
         ra, rso, rse = run(runt(rbin), inp=inp, cwd=rd)
     ga, gso, gse = run([gbin], inp=inp, cwd=gd)
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
     rf_path = os.path.join(rd, "stud")
     gf_path = os.path.join(gd, "stud")
     rf = open(rf_path).read() if os.path.exists(rf_path) else "<missing>"
     gf = open(gf_path).read() if os.path.exists(gf_path) else "<missing>"
     if rf != gf:
-        return (name, False, f"stud 文件不同:\n--- rcc ---\n{rf[:400]}\n--- gcc ---\n{gf[:400]}")
+        return (name, False, f"stud file differs:\n--- rcc ---\n{rf[:400]}\n--- gcc ---\n{gf[:400]}")
     return (name, True, "")
 
 
@@ -343,14 +343,14 @@ def run_t50(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败: " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, _ = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     t50dir = os.path.join(ROOT, "tests", "t50")
     rcc_out = os.path.join(t50dir, "out-rcc.txt")
     with open(rcc_out, "w") as f:
@@ -406,14 +406,14 @@ def run_t54(src):
     gbin = os.path.join(OUT, name + ".gcc")
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败: " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
     ra, rso, rse = run_product(rbin)
     ga, gso, _ = run([gbin])
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     t54dir = os.path.join(ROOT, "tests", "t54")
     rcc_out = os.path.join(t54dir, "out-rcc.txt")
     with open(rcc_out, "w") as f:
@@ -445,12 +445,12 @@ def run_t56(src):
         rbin = os.path.join(OUT, name + "_" + label + ".rcc" + EXT)
         rc, _, se = run([RCC] + EXTRA + ["-o", rbin, csrc])
         if rc != 0:
-            return (name, False, f"{label}: rcc 编译失败: " + se.strip()[:400])
+            return (name, False, f"{label}: rcc compile failed: " + se.strip()[:400])
         ra, rso, rse = run_product(rbin)
         if ra != 131:
-            return (name, False, f"{label}: 退出码={ra}, 期望 131; err={rse[:200]}")
+            return (name, False, f"{label}: exit={ra}, expected 131; err={rse[:200]}")
         if "rcc: division by zero" not in rse:
-            return (name, False, f"{label}: stderr 缺少诊断: " + rse[:200])
+            return (name, False, f"{label}: missing diagnostic on stderr: " + rse[:200])
     return (name, True, "")
 
 
@@ -476,10 +476,10 @@ def run_t53(src):
     gbin = os.path.join(gd, "a")
     rc, _, se = run([RCC] + EXTRA + ["-o", rbin, src])
     if rc != 0:
-        return (name, False, "rcc 编译失败: " + se.strip()[:600])
+        return (name, False, "rcc compile failed: " + se.strip()[:600])
     gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-I", INC, "-o", gbin, src])
     if gc != 0:
-        return (name, False, "gcc 参照编译失败: " + ge.strip()[:600])
+        return (name, False, "reference gcc compile failed: " + ge.strip()[:600])
 
     if WIN:
         ra, rso, rse = run([WINE, rbin], inp=inp, cwd=rd)
@@ -487,13 +487,13 @@ def run_t53(src):
         ra, rso, rse = run(runt(rbin), inp=inp, cwd=rd)
     ga, gso, gse = run([gbin], inp=inp, cwd=gd)
     if ra != ga:
-        return (name, False, f"退出码不同: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
     if rso != gso:
-        return (name, False, f"输出不同:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
     r_gone = not os.path.exists(os.path.join(rd, target))
     g_gone = not os.path.exists(os.path.join(gd, target))
     if r_gone != g_gone:
-        return (name, False, f"删除后存在性不同: rcc_gone={r_gone} gcc_gone={g_gone}")
+        return (name, False, f"existence after deletion differs: rcc_gone={r_gone} gcc_gone={g_gone}")
     return (name, True, "")
 
 
@@ -512,7 +512,7 @@ def main():
         base = os.path.splitext(os.path.basename(f))[0]
         if base in ILP32_SKIP or base in BLOCKED:
             skip += 1
-            why = "blocked" if base in BLOCKED else "ILP32 语义差异"
+            why = "blocked" if base in BLOCKED else "ILP32 semantic difference"
             print(f"  SKIP  {base} ({why})")
             continue
         if base in INT128_SKIP:
@@ -636,7 +636,7 @@ def main():
         else:
             fail += 1
             print(f"  FAIL  {name}\n{msg}\n")
-    # 多文件链接
+    # multi-file link
     link_dir = os.path.join(ROOT, "tests", "link")
     name, good, msg = multi("link", [os.path.join(link_dir, "main.c"), os.path.join(link_dir, "util.c")],
                             ["-I", link_dir], ["-I", link_dir])
@@ -645,14 +645,14 @@ def main():
     else:
         fail += 1; print(f"  FAIL  link(multi-file)\n{msg}\n")
 
-    # 负例门禁：诊断是 parser 层，跨目标一致，因此所有目标都跑
+    # negative gate: diagnostics are parser level and target independent, so run them everywhere
     ok, fail = neg_gate(ok, fail)
 
-    # 裸机：-nostdlib + 手写 _start（x86 Linux 目标专属；PE 与交叉目标跳过）
+    # freestanding: -nostdlib plus a hand-written _start (x86 Linux only; PE and cross targets skip)
     if WIN or TARGET:
         total = len(files) + 1 - skip + len(NEG_CASES)
-        extra = f"，{skip} 个 ILP32 差异跳过" if skip else ""
-        print(f"\n{ok} passed, {fail} failed, {total} total (freestanding 跳过{extra})")
+        extra = f", {skip} ILP32 cases skipped" if skip else ""
+        print(f"\n{ok} passed, {fail} failed, {total} total (freestanding skipped{extra})")
         sys.exit(1 if fail else 0)
     fs_dir = os.path.join(ROOT, "tests", "freestanding")
     name, good, msg = multi("freestanding",
@@ -663,7 +663,7 @@ def main():
     else:
         fail += 1; print(f"  FAIL  freestanding\n{msg}\n")
 
-    # 目标文件模式：rcc -c 自己产 ELF .o，交给 gcc 链接，结果必须与 gcc 全量编译一致
+    # object mode: rcc -c emits an ELF .o, gcc links it, the result must match a full gcc build
     srcs = [os.path.join(link_dir, "main.c"), os.path.join(link_dir, "util.c")]
     objs = []
     obj_ok = True
@@ -678,15 +678,15 @@ def main():
         b = os.path.join(OUT, "obj_mode.bin")
         rc, _, se = run(["gcc", "-o", b] + objs)
         if rc != 0:
-            obj_ok = False; err = "gcc 链接 rcc 产出的 .o 失败: " + se.strip()[:400]
+            obj_ok = False; err = "gcc failed to link an rcc-produced .o: " + se.strip()[:400]
         else:
             a, so, _ = run([b])
             gc, _, _ = run(["gcc", "-std=gnu99", "-w", "-I", link_dir, "-o", b + ".g"] + srcs)
             gso = run([b + ".g"])[1]
             if so != gso:
-                obj_ok = False; err = f"输出不同: rcc={so[:300]} gcc={gso[:300]}"
+                obj_ok = False; err = f"output differs: rcc={so[:300]} gcc={gso[:300]}"
     if obj_ok:
-        ok += 1; print("  PASS  object-mode(-c → ELF .o → gcc 链接)")
+        ok += 1; print("  PASS  object-mode(-c -> ELF .o -> gcc link)")
     else:
         fail += 1; print(f"  FAIL  object-mode\n{err}\n")
 

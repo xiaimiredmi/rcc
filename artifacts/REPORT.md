@@ -20,7 +20,7 @@ golden sample and the CJK gate.
   identifier.
 - C23 keywords in `--std=c23`: `bool` (= `_Bool`), `true`, `false`,
   `nullptr` (zero pointer constant, `sizeof(nullptr) == 8` on x86-64).
-- Fixed the shipped `一键-自检.bat`: its `for /r ... in (rcc.exe)` loop
+- Fixed the shipped `one-click-selfcheck.bat`: its `for /r ... in (rcc.exe)` loop
   enumerated every subdirectory and picked `include\rcc.exe`, so the Windows
   self-check always failed; it now points at the real unpacked `rcc.exe`.
 
@@ -69,15 +69,15 @@ Recorded as an environment boundary, not a compiler defect. The released
 
 ## 5. Four columns
 
-- 已完成: `--std` 解析、预定义宏、动态宏、`__func__`、C23 `bool`/`true`/
-  `false`/`nullptr`、`.bat` 自检修复、3 个回归用例 + c23 对拍种子、版本
-  1.4.7 -> 1.4.8（10 处同步）、C23-MATRIX.md 建立。
-- 部分: `nullptr_t` 作为类型名未实现（`nullptr` 常量本身可用）；`typeof_unqual`
-  仍是 `typeof` 别名；`__TIME__` 报 UTC 而非本地时间。
-- 未完成: 其余全部 P0/P1/P2 项（见 C23-MATRIX.md 与 GAP-vs-gcc-clang.md）。
-- 硬边界: 交叉目标工具链（musl 三 target、mingw-w64、qemu-user、wine）在本机
-  不可用，本轮无法重产 8 个发行包；`gcc` 13.3 无 `-std=c23`（只有 c2x），精确
-  版本对拍需 gcc 15（Ubuntu 26.04）。
+- Done: `--std` parsing, predefined macros, dynamic macros, `__func__`, C23 `bool`/`true`/
+  `false`/`nullptr`, the `.bat` self-check fix, 3 regression cases plus the C23 diff seeds, version
+  1.4.7 -> 1.4.8 (10 sync points), and the C23-MATRIX.md baseline.
+- Partial: `nullptr_t` as a type name is missing (the `nullptr` constant works); `typeof_unqual`
+  is still a `typeof` alias; `__TIME__` reports UTC instead of local time.
+- Not done: every remaining P0/P1/P2 item (see C23-MATRIX.md and GAP-vs-gcc-clang.md).
+- Hard boundary: the cross toolchains (three musl targets, mingw-w64, qemu-user, wine) are
+  unavailable on this machine, so the eight release packages cannot be rebuilt here; `gcc` 13.3
+  has no `-std=c23` (only c2x), so exact version diffing needs gcc 15 (Ubuntu 26.04).
 
 ## 6. Round 2 (binary literals + digit separators + #elifdef)
 
@@ -97,7 +97,7 @@ Results:
 
 ## 7. Round 3 (C23 parser relaxations: verified already-working)
 
-`t63_c23_relaxations.c` locks in four P0 items that were "未核对" in the
+`t63_c23_relaxations.c` locks in four P0 items that were unverified in the
 handoff and already work, byte-identical with gcc:
 
 - empty initializer `int a[3] = {};`
@@ -504,7 +504,7 @@ Six-target regression after Round 32:
   initialized data declaration"). Reverted an over-eager acceptance and now
   emit a matching explicit diagnostic (`tests/c23/neg_constexpr_fn.c`).
 - Net state: `constexpr` objects (block + file scope) are the complete,
-  standard C23 surface; the PROMPT's "对象与函数" wording is corrected.
+  standard C23 surface; the PROMPT wording about objects and functions is corrected.
 
 Six-target regression after Round 33 (unchanged from R32; source change is an
 error-path diagnostic only):
@@ -532,7 +532,7 @@ error-path diagnostic only):
   lines across 19 files), delegated to five parallel subagents over disjoint
   file sets. Code, string literals, and logic are untouched; verification is
   `grep` clean for both CJK ideographs and full-width/CJK punctuation.
-- This closes the "0 中文" red line at the source level too (the shipped-face
+- This closes the "no Chinese characters" red line at the source level too (the shipped-face
   gate and the binary strings scan were already clean).
 
 Six-target regression after R34+R35:
@@ -738,7 +738,7 @@ Final acceptance sweep, no source change (packages stay at Round 43 md5):
 
 ### Four-column gap (honest, no "C23 complete" claim)
 
-- **已完成 (done)**: P0 syntax/preprocessor — bool/true/false, nullptr(nullptr_t),
+- **Done**: P0 syntax/preprocessor - bool/true/false, nullptr(nullptr_t),
   constexpr objects, typeof/typeof_unqual, auto, binary literals + digit
   separators, u8 char type, `__VA_OPT__`, `#elifdef/#elifndef`, `#warning`,
   label+declaration, `{}`, unnamed params, `()`==`(void)`, `static_assert`,
@@ -749,13 +749,13 @@ Final acceptance sweep, no source change (packages stay at Round 43 md5):
   `<stdbit.h>`, `<stdckdint.h>`, `<stdatomic.h>`, `<stddef.h>` (nullptr_t +
   unreachable). P2 — `-W*`, `-Werror`, `-std=c23`, `-M/-MM/-MD/-MMD`, `-g`
   (x86-64 `.debug_line`).
-- **部分 (partial)**: `typeof_unqual` (qualifiers not modelled), bit-field
+- **Partial**: `typeof_unqual` (qualifiers not modelled), bit-field
   layout vs gcc, `_Thread_local` (single-thread model), printf `%n/%a/*`,
   `-W` argument truncation, `-g` (x86-64 ELF only), math accuracy ~1e-12.
-- **未完成 (not done)**: `long double` 80-bit x87 (`sizeof==16`) on x86-64 —
+- **Not done**: `long double` 80-bit x87 (`sizeof==16`) on x86-64 -
   currently double + warning; `_BitInt(N)` arbitrary precision arithmetic —
   currently explicit E0400.
-- **硬边界 (hard boundary)**: these two need cross-backend arbitrary-precision
+- **Hard boundary**: these two need cross-backend arbitrary-precision
   / x87 rewrites that are out of scope for the remaining rounds; both carry an
   explicit diagnostic and are marked honestly in C23-MATRIX.md, so no silent
   miscompilation.

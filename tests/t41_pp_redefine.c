@@ -1,19 +1,19 @@
 #include <stdio.h>
 #include <stdbool.h>
 
-/* 空注解宏：多个兄弟位置都应被展开（不被"正在展开"守卫误拦）。 */
+/* Empty annotation macro: it must expand in sibling positions, not be blocked as still expanding. */
 #define __bitwise
 #define __force
 typedef __bitwise unsigned int be32;
 typedef __bitwise unsigned int le32;
 typedef __bitwise unsigned short le16;
 
-/* 对象式别名指向函数式宏：重扫后函数式宏应识别紧随的 '('。 */
+/* Object-like alias of a function-like macro: the rescan must see the following '. */
 #define __cpu_to_le16(x) ((le16)(__u16)(x))
 #define cpu_to_le16 __cpu_to_le16
 typedef unsigned short __u16;
 
-/* 重定义后 #if 必须取最新值。 */
+/* After redefinition, #if must use the newest value. */
 #define HZ 250
 #undef HZ
 #define HZ 250

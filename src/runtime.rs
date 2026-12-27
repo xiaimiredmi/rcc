@@ -3006,6 +3006,7 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
         .preprocess_str(LIBC, "<rcc-runtime>")
         .map_err(|e| format!("runtime libc (preprocess): {}", e))?;
     let prog = Parser::new(toks, abi, false)
+        .runtime_lp64()
         .parse_program()
         .map_err(|e| format!("runtime libc (parse): {}", e))?;
     let obj = if matches!(abi, Abi::I386 | Abi::Win32) {

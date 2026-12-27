@@ -4,15 +4,21 @@
 typedef char int8_t;
 typedef short int16_t;
 typedef int int32_t;
-typedef long int64_t;
-
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
+#if defined(_WIN64) || defined(_WIN32)
+/* LLP64: 64-bit integers and pointer-sized integers are long long, not long */
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef long long intptr_t;
+typedef unsigned long long uintptr_t;
+#else
+typedef long int64_t;
 typedef unsigned long uint64_t;
-
 typedef long intptr_t;
 typedef unsigned long uintptr_t;
+#endif
 
 #define INT8_MAX 127
 #define INT16_MAX 32767

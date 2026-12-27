@@ -1,4 +1,4 @@
-/* 浮点：字面量/四则/比较/强转/数组/结构体成员/sqrt/fabs */
+/* floats: literals, arithmetic, comparison, casts, arrays, struct members, sqrt, fabs */
 int printf(const char *fmt, ...);
 
 double g = 2.5;
