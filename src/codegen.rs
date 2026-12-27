@@ -629,10 +629,22 @@ impl Codegen {
             Ty::Int => self.w("  movslq (%rax), %rax"),
             Ty::Long | Ty::Ptr(_) => self.w("  mov (%rax), %rax"),
             Ty::Double => self.w("  movsd (%rax), %xmm0"),
+            Ty::BitInt(n) => match bitint_storage(*n) {
+                1 => self.w("  movsbl (%rax), %eax"),
+                2 => self.w("  movswl (%rax), %eax"),
+                4 => self.w("  movslq (%rax), %rax"),
+                _ => self.w("  mov (%rax), %rax"),
+            },
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.w("  movzbl (%rax), %eax"),
                 Ty::Short => self.w("  movzwl (%rax), %eax"),
                 Ty::Int => self.w("  movl (%rax), %eax"),
+                Ty::BitInt(n) => match bitint_storage(*n) {
+                    1 => self.w("  movzbl (%rax), %eax"),
+                    2 => self.w("  movzwl (%rax), %eax"),
+                    4 => self.w("  movl (%rax), %eax"),
+                    _ => self.w("  mov (%rax), %rax"),
+                },
                 _ => self.w("  mov (%rax), %rax"),
             },
             Ty::Array(..) | Ty::Struct(_) | Ty::Union(_) | Ty::Func(_) | Ty::Void => {}
@@ -653,10 +665,22 @@ impl Codegen {
             Ty::Int => self.w("  mov %eax, (%rdi)"),
             Ty::Long | Ty::Ptr(_) => self.w("  mov %rax, (%rdi)"),
             Ty::Double => self.w("  movsd %xmm0, (%rdi)"),
+            Ty::BitInt(n) => match bitint_storage(*n) {
+                1 => self.w("  mov %al, (%rdi)"),
+                2 => self.w("  mov %ax, (%rdi)"),
+                4 => self.w("  mov %eax, (%rdi)"),
+                _ => self.w("  mov %rax, (%rdi)"),
+            },
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.w("  mov %al, (%rdi)"),
                 Ty::Short => self.w("  mov %ax, (%rdi)"),
                 Ty::Int => self.w("  mov %eax, (%rdi)"),
+                Ty::BitInt(n) => match bitint_storage(*n) {
+                    1 => self.w("  mov %al, (%rdi)"),
+                    2 => self.w("  mov %ax, (%rdi)"),
+                    4 => self.w("  mov %eax, (%rdi)"),
+                    _ => self.w("  mov %rax, (%rdi)"),
+                },
                 _ => self.w("  mov %rax, (%rdi)"),
             },
             Ty::Struct(_) | Ty::Union(_) => {
@@ -1061,13 +1085,32 @@ impl Codegen {
             Ty::Char => self.w("  movsbl %al, %eax"),
             Ty::Short => self.w("  movswl %ax, %eax"),
             Ty::Int => self.w("  movslq %eax, %rax"),
+            Ty::BitInt(n) => self.trunc_bitint(*n, true),
             Ty::Unsigned(t) => match &**t {
                 Ty::Char => self.w("  movzbl %al, %eax"),
                 Ty::Short => self.w("  movzwl %ax, %eax"),
                 Ty::Int => self.w("  mov %eax, %eax"),
+                Ty::BitInt(n) => self.trunc_bitint(*n, false),
                 _ => {}
             },
             _ => {}
+        }
+    }
+
+    /// Truncate %rax to the N-bit value of `_BitInt(N)` (or its unsigned form).
+    /// signed=true sign-extends bit N-1, signed=false zero-fills above bit N-1.
+    fn trunc_bitint(&mut self, n: u32, signed: bool) {
+        if n >= 64 {
+            return; // full 64-bit width: no truncation needed
+        }
+        if signed {
+            let shift = 64 - n;
+            self.emit(format_args!("  shl ${}, %rax", shift));
+            self.emit(format_args!("  sar ${}, %rax", shift));
+        } else {
+            let mask = (1u64 << n) - 1;
+            self.emit(format_args!("  movabs ${}, %rcx", mask));
+            self.w("  and %rcx, %rax");
         }
     }
 
@@ -1079,6 +1122,9 @@ impl Codegen {
                 self.emit(format_args!("  movabs ${}, %rax", v));
                 if n.ty.is_int128() {
                     self.w("  xor %edx, %edx");
+                }
+                if let Some(bw) = n.ty.bitint_width() {
+                    self.trunc_bitint(bw, !n.ty.is_unsigned());
                 }
             }
             NodeKind::Float(v) => {
@@ -1134,6 +1180,9 @@ impl Codegen {
                     self.cast_to(&lhs.ty, &rhs.ty)?;
                 }
                 self.pop("%rdi");
+                if let Some(bw) = lhs.ty.bitint_width() {
+                    self.trunc_bitint(bw, !lhs.ty.is_unsigned());
+                }
                 self.store(&lhs.ty)?;
                 if lhs.ty.is_aggregate() {
                     self.w("  mov %rdi, %rax");
@@ -1142,6 +1191,9 @@ impl Codegen {
             NodeKind::Cast(e) => {
                 self.gen_expr(e)?;
                 self.cast_to(&n.ty, &e.ty)?;
+                if let Some(bw) = n.ty.bitint_width() {
+                    self.trunc_bitint(bw, !n.ty.is_unsigned());
+                }
             }
             NodeKind::Comma(a, b) => {
                 self.gen_expr(a)?;
@@ -1426,6 +1478,10 @@ impl Codegen {
                         self.w("  mov %rdi, %rax");
                         self.w(if ushr { "  shr %cl, %rax" } else { "  sar %cl, %rax" });
                     }
+                }
+                // _BitInt arithmetic wraps to N bits after every operation.
+                if let Some(bw) = n.ty.bitint_width() {
+                    self.trunc_bitint(bw, !n.ty.is_unsigned());
                 }
             }
             NodeKind::FuncAddr(name) => {

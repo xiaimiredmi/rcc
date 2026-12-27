@@ -381,7 +381,7 @@ impl CodegenA64 {
                 _ => self.e.ldr_x(X0, X0, 0),
             },
             Ty::Array(..) | Ty::Struct(_) | Ty::Union(_) | Ty::Func(_) | Ty::Void => {}
-            Ty::Int128 | Ty::Unsigned128 => {
+            Ty::Int128 | Ty::Unsigned128 | Ty::BitInt(_) => {
                 return Err("__int128 not supported on this target".to_string())
             }
         }

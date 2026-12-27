@@ -733,9 +733,17 @@ impl Parser {
                     self.next();
                 }
                 "_BitInt" => {
-                    return Err(self.err(
-                        "unsupported type: _BitInt(N) is not implemented in this build",
-                    ));
+                    self.next();
+                    self.expect("(")?;
+                    let e = self.assign_expr()?;
+                    self.expect(")")?;
+                    let n = const_eval(&e).ok_or_else(|| {
+                        self.err("_BitInt width must be an integer constant expression")
+                    })?;
+                    if n < 1 || n > 128 {
+                        return Err(self.err("_BitInt width must be between 1 and 128"));
+                    }
+                    base = Some(Ty::BitInt(n as u32));
                 }
                 "_Thread_local" | "__thread" => {
                     // Single-threaded TLS: rcc has no pthreads, so a TLS object

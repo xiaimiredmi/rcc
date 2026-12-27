@@ -116,9 +116,24 @@ pub enum Ty {
     Int128,
     /// Unsigned 128-bit integer (unsigned __int128 / __uint128_t).
     Unsigned128,
+    /// Signed N-bit integer (`_BitInt(N)`). Storage is rounded up to 1/2/4/8/16
+    /// bytes; arithmetic is truncated to N bits. `unsigned _BitInt(N)` wraps
+    /// this in `Unsigned`, like every other integer type.
+    BitInt(u32),
     /// Unsigned integer: the inner type is always Char / Short / Int / Long.
     /// Only affects zero-extension, logical shift right, unsigned div/mod and unsigned comparison; the width is unchanged.
     Unsigned(Box<Ty>),
+}
+
+/// Storage width in bytes of `_BitInt(N)` (rounded up to the next power of two).
+pub fn bitint_storage(n: u32) -> usize {
+    match n {
+        1..=8 => 1,
+        9..=16 => 2,
+        17..=32 => 4,
+        33..=64 => 8,
+        _ => 16,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +178,7 @@ impl PartialEq for Ty {
             (Ty::Int128, Ty::Int128) => true,
             (Ty::Unsigned128, Ty::Unsigned128) => true,
             (Ty::Int128, Ty::Unsigned128) | (Ty::Unsigned128, Ty::Int128) => true,
+            (Ty::BitInt(a), Ty::BitInt(b)) => a == b,
             // unsigned and the same-width signed type agree on width, so they may be mutually assigned / passed
             (Ty::Unsigned(a), b) | (b, Ty::Unsigned(a)) => {
                 size_of(a) == size_of(b) && b.is_integer()
@@ -211,6 +227,7 @@ pub fn size_of(t: &Ty) -> usize {
         Ty::Func(_) => ptr_size(),
         Ty::Double => 8,
         Ty::Int128 | Ty::Unsigned128 => 16,
+        Ty::BitInt(n) => bitint_storage(*n),
         Ty::Unsigned(t) => size_of(t),
     }
 }
@@ -225,6 +242,7 @@ pub fn align_of(t: &Ty) -> usize {
         Ty::Int => 4,
         Ty::Double => 8,
         Ty::Int128 | Ty::Unsigned128 => 16,
+        Ty::BitInt(n) => bitint_storage(*n),
         Ty::Unsigned(t) => align_of(t),
         _ => ptr_size(),
     }
@@ -232,7 +250,18 @@ pub fn align_of(t: &Ty) -> usize {
 
 impl Ty {
     pub fn is_integer(&self) -> bool {
-        matches!(self, Ty::Char | Ty::Short | Ty::Int | Ty::Long | Ty::Int128 | Ty::Unsigned128 | Ty::Unsigned(_))
+        matches!(self, Ty::Char | Ty::Short | Ty::Int | Ty::Long | Ty::Int128 | Ty::Unsigned128 | Ty::BitInt(_) | Ty::Unsigned(_))
+    }
+    /// The bit width for `_BitInt(N)` / `unsigned _BitInt(N)`, else None.
+    pub fn bitint_width(&self) -> Option<u32> {
+        match self {
+            Ty::BitInt(n) => Some(*n),
+            Ty::Unsigned(t) => match &**t {
+                Ty::BitInt(n) => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        }
     }
     pub fn is_int128(&self) -> bool {
         matches!(self, Ty::Int128 | Ty::Unsigned128)
@@ -297,6 +326,7 @@ impl Ty {
             Ty::Double => "double".into(),
             Ty::Int128 => "__int128".into(),
             Ty::Unsigned128 => "unsigned __int128".into(),
+            Ty::BitInt(n) => format!("_BitInt({})", n),
             Ty::Unsigned(t) => format!("unsigned {}", t.describe()),
         }
     }
