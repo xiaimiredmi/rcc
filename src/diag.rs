@@ -5,9 +5,12 @@
 pub struct Diag {
     pub code: &'static str,
     pub line: usize,
+    pub col: usize,
+    pub span: usize,
     pub msg: String,
     pub help: &'static str,
     pub suggestion: Option<String>,
+    pub note: Option<String>,
 }
 
 /// Split "line 12: something bad" into its parts.
@@ -275,21 +278,124 @@ pub fn build(raw: &str, src: &str) -> Diag {
     let (line, msg) = split(raw);
     let (code, help) = code_of(&msg);
     let mut suggestion = None;
+    let mut token: Option<String> = None;
+    if let Some(start) = msg.find('\'') {
+        if let Some(endrel) = msg[start + 1..].find('\'') {
+            let name = msg[start + 1..start + 1 + endrel].to_string();
+            if code == "E0101" && !name.is_empty() {
+                suggestion = suggest_name(&name, src);
+            }
+            token = Some(name);
+        }
+    }
+    // "expected ';' but found 'printf'" points at the token that was found, not
+    // at the missing one, which is often not on the line at all.
+    if let Some(found) = quoted_after(&msg, "found '") {
+        if !found.is_empty() {
+            token = Some(found);
+        }
+    }
+    let (col, span) = locate(Diag::source_line(src, line), token.as_deref(), code);
+    // A library name that is simply missing its header is by far the most common
+    // unknown identifier, so name the header instead of leaving the reader to
+    // guess which include to add.
+    let mut note = None;
     if code == "E0101" {
-        if let Some(start) = msg.find('\'') {
-            if let Some(end) = msg[start + 1..].find('\'') {
-                let name = &msg[start + 1..start + 1 + end];
-                suggestion = suggest_name(name, src);
+        if let Some(name) = token.clone() {
+            if let Some(hdr) = header_of(&name) {
+                note = Some(format!("'{}' is part of the C library; include <{}>", name, hdr));
             }
         }
     }
     Diag {
         code,
         line,
+        col,
+        span,
         msg,
         help,
         suggestion,
+        note,
     }
+}
+
+/// Where a well-known C library name is declared. Only used to explain an
+/// undefined identifier, never to invent a symbol that rcc does not provide.
+fn header_of(name: &str) -> Option<&'static str> {
+    match name {
+        "printf" | "fprintf" | "sprintf" | "snprintf" | "puts" | "putchar" | "getchar" | "scanf"
+        | "sscanf" | "fscanf" | "fopen" | "fclose" | "fread" | "fwrite" | "fseek" | "ftell"
+        | "rewind" | "fgetc" | "fputc" | "fgets" | "fputs" | "remove" | "rename" | "perror"
+        | "feof" | "fflush" => Some("stdio.h"),
+        "malloc" | "calloc" | "realloc" | "free" | "atoi" | "atol" | "strtol" | "strtoul"
+        | "exit" | "abort" | "getenv" | "system" | "qsort" | "abs" | "labs" => Some("stdlib.h"),
+        "strlen" | "strcpy" | "strncpy" | "strcat" | "strncat" | "strcmp" | "strncmp" | "memcpy"
+        | "memmove" | "memset" | "memcmp" | "strchr" | "strrchr" | "strstr" | "strdup" => {
+            Some("string.h")
+        }
+        "unlink" => Some("unistd.h"),
+        "_unlink" => Some("io.h"),
+        "sqrt" | "pow" | "sin" | "cos" | "tan" | "fabs" | "floor" | "ceil" | "log" | "exp"
+        | "fmod" => Some("math.h"),
+        "time" | "clock" | "difftime" => Some("time.h"),
+        "isalpha" | "isdigit" | "isspace" | "toupper" | "tolower" => Some("ctype.h"),
+        "assert" => Some("assert.h"),
+        "setjmp" | "longjmp" => Some("setjmp.h"),
+        "errno" => Some("errno.h"),
+        _ => None,
+    }
+}
+
+fn quoted_after(msg: &str, needle: &str) -> Option<String> {
+    let p = msg.find(needle)? + needle.len();
+    let rest = &msg[p..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
+/// Find the column (1-based, in characters) and the width of the span that the
+/// caret should underline. The token quoted by the message wins; when it is not
+/// on the line, punctuation diagnostics point just past the last character and
+/// everything else falls back to the first non-space column.
+fn locate(line_text: Option<&str>, token: Option<&str>, code: &str) -> (usize, usize) {
+    let text = match line_text {
+        Some(t) => t,
+        None => return (0, 0),
+    };
+    let chars: Vec<char> = text.chars().collect();
+    if let Some(tok) = token {
+        if !tok.is_empty() {
+            let t: Vec<char> = tok.chars().collect();
+            let word = is_ident_start(t[0]);
+            let mut i = 0usize;
+            while i + t.len() <= chars.len() {
+                if chars[i..i + t.len()] == t[..] {
+                    let before_ok = !word || i == 0 || !is_ident_char(chars[i - 1]);
+                    let after_ok =
+                        !word || i + t.len() == chars.len() || !is_ident_char(chars[i + t.len()]);
+                    if before_ok && after_ok {
+                        return (i + 1, t.len());
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if code == "E0201" || code == "E0202" || code == "E0203" || code == "E0204" {
+        let mut end = chars.len();
+        while end > 0 && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        return (end + 1, 1);
+    }
+    let lead = chars
+        .iter()
+        .take_while(|c| c.is_whitespace())
+        .count();
+    if lead >= chars.len() {
+        return (1, 1);
+    }
+    (lead + 1, 1)
 }
 
 impl Diag {
@@ -302,6 +408,8 @@ impl Diag {
     const CYAN: &'static str = "\x1b[36m";
     const GREEN: &'static str = "\x1b[32m";
     const BOLD_CYAN: &'static str = "\x1b[1;36m";
+    const BOLD_RED: &'static str = "\x1b[1;31m";
+    const BOLD_GREEN: &'static str = "\x1b[1;32m";
 
     fn paint(color: bool, code: &str, text: &str) -> String {
         if color {
@@ -319,35 +427,132 @@ impl Diag {
         src.lines().nth(line - 1)
     }
 
+    /// Paint the reported span inside the source line so the token that caused
+    /// the diagnostic stands out from the rest of the text.
+    fn highlight_line(line_text: &str, col: usize, span: usize, color: bool) -> String {
+        if !color || col == 0 {
+            return line_text.to_string();
+        }
+        let chars: Vec<char> = line_text.chars().collect();
+        let start = col - 1;
+        if start >= chars.len() {
+            return line_text.to_string();
+        }
+        let end = std::cmp::min(start + std::cmp::max(span, 1), chars.len());
+        let head: String = chars[..start].iter().collect();
+        let mid: String = chars[start..end].iter().collect();
+        let tail: String = chars[end..].iter().collect();
+        format!(
+            "{}{}{}{}{}",
+            head,
+            Self::BOLD_RED,
+            mid,
+            Self::RESET,
+            tail
+        )
+    }
+
     /// Human readable form, one diagnostic per error. When `color` is false
     /// the output contains no ANSI escape sequences at all.
+    ///
+    /// Shape, with the offending token underlined and painted in the source
+    /// line itself:
+    ///
+    /// ```text
+    /// main.c:45:12: error[E0101]: undefined identifier 'unlink'
+    ///    |
+    /// 45 |         if(unlink(SAVE_FILE) == 0)
+    ///    |            ^^^^^^
+    ///    |
+    ///    = help: did you mean '_unlink'?
+    /// ```
     pub fn render(&self, file: &str, src: &str, color: bool) -> String {
         let mut s = String::new();
-        let level = "error";
-        if self.line > 0 {
-            let loc = format!("{}:{}: ", file, self.line);
-            s.push_str(&Self::paint(color, Self::BOLD_CYAN, &loc));
+        let (level, level_color) = if self.msg.starts_with("warning") {
+            ("warning", Self::YELLOW)
+        } else {
+            ("error", Self::BOLD_RED)
+        };
+        let mut body = self.msg.clone();
+        if let Some(rest) = body.strip_prefix("warning:") {
+            body = rest.trim().to_string();
         }
-        let level_painted = Self::paint(color, Self::RED, level);
-        s.push_str(&format!("{}[{}]: {}\n", level_painted, self.code, self.msg));
+        if let Some(rest) = body.strip_prefix("error:") {
+            body = rest.trim().to_string();
+        }
 
-        // Source snippet and caret under the first non-space column.
+        let mut head = String::new();
+        if self.line > 0 {
+            let loc = if self.col > 0 {
+                format!("{}:{}:{}: ", file, self.line, self.col)
+            } else {
+                format!("{}:{}: ", file, self.line)
+            };
+            head.push_str(&Self::paint(color, Self::BOLD_CYAN, &loc));
+        }
+        head.push_str(&Self::paint(color, level_color, level));
+        head.push_str(&format!(
+            "{}: {}\n",
+            Self::paint(color, level_color, &format!("[{}]", self.code)),
+            body
+        ));
+        s.push_str(&head);
+
         if let Some(line_text) = Self::source_line(src, self.line) {
-            let lead = line_text
-                .chars()
-                .take_while(|c| c.is_whitespace())
-                .count();
-            s.push_str(&format!("{}\n", line_text));
-            let caret: String = format!("{:width$}^", "", width = lead);
-            s.push_str(&format!("{}\n", Self::paint(color, Self::GREEN, &caret)));
+            let width = self.line.to_string().len();
+            let pad = " ".repeat(width);
+            let bar = Self::paint(color, Self::CYAN, "|");
+            s.push_str(&format!("{} {}\n", pad, bar));
+            s.push_str(&format!(
+                "{} {} {}\n",
+                Self::paint(
+                    color,
+                    Self::BOLD_CYAN,
+                    &format!("{:>width$}", self.line, width = width)
+                ),
+                bar,
+                Self::highlight_line(line_text, self.col, self.span, color)
+            ));
+            let spaces = " ".repeat(self.col.saturating_sub(1));
+            let carets = "^".repeat(std::cmp::max(self.span, 1));
+            s.push_str(&format!(
+                "{} {} {}{}\n",
+                pad,
+                bar,
+                spaces,
+                Self::paint(color, Self::BOLD_RED, &carets)
+            ));
+            if self.suggestion.is_some() || !self.help.is_empty() {
+                s.push_str(&format!("{} {}\n", pad, bar));
+            }
         }
 
         if let Some(sug) = &self.suggestion {
-            let tag = Self::paint(color, Self::CYAN, "help");
-            s.push_str(&format!("  = {}: did you mean '{}'?\n", tag, sug));
-        } else if !self.help.is_empty() {
-            let tag = Self::paint(color, Self::CYAN, "help");
-            s.push_str(&format!("  = {}: {}\n", tag, self.help));
+            let tag = Self::paint(color, Self::BOLD_CYAN, "help");
+            s.push_str(&format!(
+                "{} = {}: did you mean '{}'?\n",
+                " ".repeat(self.line.to_string().len().max(1) + 1),
+                tag,
+                Self::paint(color, Self::BOLD_GREEN, sug)
+            ));
+        }
+        if !self.help.is_empty() {
+            let tag = Self::paint(color, Self::BOLD_CYAN, "help");
+            s.push_str(&format!(
+                "{} = {}: {}\n",
+                " ".repeat(self.line.to_string().len().max(1) + 1),
+                tag,
+                self.help
+            ));
+        }
+        if let Some(note) = &self.note {
+            let tag = Self::paint(color, Self::BOLD_CYAN, "note");
+            s.push_str(&format!(
+                "{} = {}: {}\n",
+                " ".repeat(self.line.to_string().len().max(1) + 1),
+                tag,
+                note
+            ));
         }
         s
     }
@@ -359,9 +564,10 @@ impl Diag {
             None => "null".to_string(),
         };
         format!(
-            "{{\"file\":\"{}\",\"line\":{},\"code\":\"{}\",\"message\":\"{}\",\"suggestion\":{}}}",
+            "{{\"file\":\"{}\",\"line\":{},\"column\":{},\"code\":\"{}\",\"message\":\"{}\",\"suggestion\":{}}}",
             file,
             self.line,
+            self.col,
             self.code,
             self.msg.replace('"', "'"),
             sug

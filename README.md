@@ -243,6 +243,22 @@ pointer size from the target before it builds the runtime, and the variadic
 output of an AArch64/ARMv7/i386 object matches the same source compiled
 directly.
 
+Unreleased (after 1.4.9): `unlink` and `_unlink` are real runtime entry points on
+every backend (`DeleteFileA` on the Windows targets, the `unlink` syscall on
+POSIX), with `<unistd.h>` and `<io.h>` supplying the declarations, so a source
+file that includes `<io.h>` and calls `unlink` compiles and links exactly like
+it does under clang-cl, and the same file still builds on Linux, aarch64, armv7
+and i386. Regression case t109 covers it on all four targets. Diagnostics gained
+the pieces that make a failure locatable without counting characters: the header
+is now `file:line:column`, the snippet is indented under a gutter with the
+line number, the caret spans the whole offending token instead of sitting on the
+first non-space column, the token itself is highlighted inside the source line,
+punctuation errors point at the token the parser found, and an undeclared
+standard function names the header that declares it. `--color=always` now paints
+the location and gutter bold cyan, the level and caret bold red and a suggested
+replacement bold green; `--fix-json` publishes the new `column` field and t51
+checks the palette.
+
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and
@@ -509,13 +525,20 @@ stays freestanding.
 
 ## Headers
 
-27 headers ship with the compiler, so a machine without GCC, Clang, Python or
+29 headers ship with the compiler, so a machine without GCC, Clang, Python or
 any other toolchain can still compile:
 
-`assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h
+`assert.h ctype.h errno.h float.h inttypes.h io.h iso646.h limits.h locale.h
 math.h pthread.h setjmp.h stdalign.h stdarg.h stdatomic.h stdbit.h stdbool.h
 stdckdint.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h
-threads.h time.h uchar.h wchar.h`
+threads.h time.h uchar.h unistd.h wchar.h`
+
+* `<unistd.h>` and `<io.h>` cover the file-removal spelling of each platform:
+  `unlink` is declared in both, plus `_unlink` in `<io.h>`, and all three names
+  run the same runtime code (`DeleteFileA` on Windows, `unlink` on POSIX), so a
+  source file written for clang on Windows or gcc on Linux compiles unchanged.
+  `write` is declared in `<unistd.h>` only where the system C library provides
+  it, because the self-contained Windows runtime does not implement it.
 
 * `<float.h>` carries the IEEE binary32/binary64 constants, and the x87 80-bit
   constants on x86; the ARM targets set `LDBL_*` to the 64-bit values.
@@ -566,12 +589,26 @@ than pretending the include is missing.
 | E0502 | include file not found | |
 
 ```
-rcc bad.c                 # file:line: error[E0101]: undefined identifier 'countr'
-                          #   = help: did you mean 'counter'?
+rcc bad.c                 # file:line:column: error[E0101]: undefined identifier 'unlink2'
+                          #   |
+                          # 4 |     unlink2("x");
+                          #   |     ^^^^^^^
+                          #   = note: 'unlink' is part of the C library; include <unistd.h>
 rcc --fix bad.c           # applies the fix, then reports what is left
 rcc --fix-json bad.c      # the same edits as JSON, for editors
 rcc --explain E0101       # the long form of one code
 ```
+
+Every diagnostic carries `file:line:column`, repeats the source line under a
+gutter and underlines the exact token that failed (not merely the first
+non-space column), so the failing identifier, operator or literal is visible at
+a glance. `--fix-json` publishes the same `column`. With `--color=always` (or a
+terminal, unless `NO_COLOR` is set) the location and gutter are bold cyan, the
+level and the caret bold red, the offending token inside the source line bold
+red, and a suggested name bold green. Punctuation diagnostics point at the token
+the parser actually found (`expected ';' but found 'printf'` underlines
+`printf`), and an unknown identifier that names a standard C function says which
+header declares it.
 
 ## Limits
 
@@ -612,13 +649,13 @@ These are known and tracked:
 ## Tests
 
 ```
-python3 tests/run_tests.py                             # x86-64 host, 112/112, 0 skipped
+python3 tests/run_tests.py                             # x86-64 host, 114/114, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
-  python3 tests/run_tests.py                           # 90/90, 22 skipped (ILP32 + t46/t50/t54/t55)
+  python3 tests/run_tests.py                           # 92/92, 22 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \
-  python3 tests/run_tests.py                           # 98/98, 14 skipped (thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 100/100, 14 skipped (thread, atomic and long double cases)
 RCC_TARGET=armv7 RCC_RUNNER=qemu-arm-static \
-  python3 tests/run_tests.py                           # 89/89, 23 skipped (ILP32 + thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 91/91, 23 skipped (ILP32 + thread, atomic and long double cases)
 RCC_TARGET=windows WINE_BIN=wine64 \
   python3 tests/run_tests.py                           # PE32+ under wine (last run before t107: 49/49, t46/t50/t54 skipped)
 RCC_TARGET=win32 WINE_BIN=wine \

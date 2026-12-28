@@ -2786,6 +2786,21 @@ int remove(char *path) {
 #endif
 }
 
+/* POSIX spelling of remove(3). MSVC exports the same work as _unlink, so both
+   names are defined here and <io.h> / <unistd.h> declare them. */
+int unlink(char *path) {
+#ifdef __RCC_WIN__
+    return __rcc_DeleteFileA(path) ? 0 : -1;
+#else
+    long r = __sys_unlink(path);
+    return r < 0 ? -1 : 0;
+#endif
+}
+
+int _unlink(char *path) {
+    return unlink(path);
+}
+
 int rename(char *old, char *newp) {
 #ifdef __RCC_WIN__
     return __rcc_MoveFileA(old, newp) ? 0 : -1;

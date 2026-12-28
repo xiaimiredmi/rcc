@@ -165,11 +165,11 @@ used to take the wrong branch. That was the single largest cause of "does not co
 ## 10. What already matches GCC (to avoid underestimating it)
 
 - Integer and floating-point code generation on all six backends with zero FAILs (x64 112, i386 88, a64 96, armv7 87, win64 49, win32 compile and link)
-- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 112 pass / 0 fail / 0 skip
+- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 114 pass / 0 fail / 0 skip
 - Struct pass-by-value and return (private convention, functionally correct)
 - Designated initializers, statement expressions, `typeof`, case ranges, `##`, `_Static_assert`, `__attribute__((aligned/packed))`
 - The full x64 `__int128` set including division and modulo, two-slot returns and global initialization; t50 is 23/23 and matches gcc line by line
-- Diagnostic quality: error code, line and column, caret, help line, ANSI colours, `--fix` and `--fix-json`
+- Diagnostic quality: error code, line and column, a gutter with the source line, a caret that spans the offending token, the token highlighted inside the line, help and note lines, ANSI colours, `--fix` and `--fix-json`
 - The gold standard `a.c` to PNG is 49,348 B with md5 `3c82f8660d32ea15986552e7e81427aa`, identical on all five targets
 
 ## 11. Suggested order of work for whoever takes over

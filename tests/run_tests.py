@@ -309,8 +309,9 @@ def multi(name, srcs, extra_rcc=None, extra_gcc=None):
 
 def color_check():
     """t51: diagnostic color policy. Piped default and --color=never and
-    NO_COLOR must carry no ANSI escape; --color=always must carry the level
-    and caret codes. Runs in a non-tty harness, so auto resolves to plain."""
+    NO_COLOR must carry no ANSI escape; --color=always must carry the palette
+    (bold red for the level and the caret, bold cyan for the location and the
+    gutter). Runs in a non-tty harness, so auto resolves to plain."""
     src = os.path.join(ROOT, "tests", "t51", "color_bad.c")
 
     def run_color(extra, env=None):
@@ -329,8 +330,12 @@ def color_check():
         return False, "t51: default piped output contains ANSI escape"
 
     rc, err = run_color(["--color=always"])
-    if "\x1b[31m" not in err or "\x1b[32m" not in err:
-        return False, "t51: always missing red/green codes: " + err[:200]
+    if "\x1b[1;31m" not in err:
+        return False, "t51: always missing bold red (level/caret): " + err[:200]
+    if "\x1b[1;36m" not in err or "\x1b[36m" not in err:
+        return False, "t51: always missing cyan (location/gutter): " + err[:200]
+    if "|" not in err or "^" not in err:
+        return False, "t51: always missing the gutter or the caret: " + err[:200]
 
     rc, err = run_color(["--color=never"])
     if "\x1b[" in err:
