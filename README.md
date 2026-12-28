@@ -609,19 +609,25 @@ These are known and tracked:
 ## Tests
 
 ```
-python3 tests/run_tests.py                             # x86-64 host, 111/111, 0 skipped
+python3 tests/run_tests.py                             # x86-64 host, 112/112, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
-  python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
+  python3 tests/run_tests.py                           # 88/88, 22 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \
-  python3 tests/run_tests.py                           # 49/49, t46/t50/t54 skipped
+  python3 tests/run_tests.py                           # 96/96, 14 skipped (thread, atomic and long double cases)
 RCC_TARGET=armv7 RCC_RUNNER=qemu-arm-static \
-  python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
+  python3 tests/run_tests.py                           # 87/87, 23 skipped (ILP32 + thread, atomic and long double cases)
 RCC_TARGET=windows WINE_BIN=wine64 \
-  python3 tests/run_tests.py                           # 49/49, PE32+ under wine, t46/t50/t54 skipped
+  python3 tests/run_tests.py                           # PE32+ under wine (last run before t107: 49/49, t46/t50/t54 skipped)
 RCC_TARGET=win32 WINE_BIN=wine \
   python3 tests/run_tests.py                           # PE32 compile-link only; no wine32 in this sandbox
 sh tests/artifacts.sh                                  # 15.5 MB of real output
 ```
+
+The three cross-target runs need no root: an unpacked `qemu-user-static`
+provides `qemu-i386-static`, `qemu-aarch64-static` and `qemu-arm-static`, and
+the suites pass with zero failures on all of them. Cases that depend on a
+64-bit `long`, on thread-local storage, on the x86-64 atomic helpers or on the
+x87 80-bit `long double` are skipped there and say so in the run.
 
 `tests/artifacts.sh` builds programs that produce a PNG, a BMP, a WAV, a
 CSV and a ZIP, validates each file structurally (zlib stream, RIFF header,

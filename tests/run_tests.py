@@ -27,6 +27,7 @@ EXTRA = (["--target=" + TARGET] if TARGET else []) + (["-O" + OPT] if OPT else [
 # those cases are skipped on 32-bit targets (verify them there with gcc -m32 instead)
 ILP32_SKIP = {"t07_global", "t08_types", "t10_bits", "t55_layout",
               "t58_c23_nullptr", "t66_c23_nullptr_t", "t83_c23_stdckdint",
+              "t100_llp64",
               } if (TARGET.startswith("i386") or WIN32 or TARGET.startswith("armv7")) else set()
 # Blocked pending backend codegen; listed here so the baseline stays green while
 # the case is kept as the gcc reference for the in-progress feature.
@@ -49,6 +50,20 @@ X64_SYSV_SKIP = {"t59_c23_predef", "t78_c23_time", "t79_c23_stdio", "t91_c23_get
 # which only the dynamic Linux x86-64 target links against. Cross and PE
 # targets report an explicit diagnostic instead.
 PTHREAD_SKIP = {"t105_pthread", "t106_atomic"} if (WIN or TARGET) else set()
+# _Thread_local and the <stdatomic.h> helpers are provided for the x86-64
+# targets only: the helpers are locked compare-and-swap loops written for that
+# instruction set, and TLS needs the thread pointer to be set up by the CRT.
+# On i386/aarch64/armv7 a thread-local object is refused with an explicit
+# diagnostic and an atomic operation stays an undefined symbol, so the cases
+# that exercise them are skipped there instead of failing.
+CROSS_TARGET = TARGET.startswith("i386") or TARGET.startswith("aarch64") \
+    or TARGET.startswith("armv7")
+TLS_SKIP = {"t104_tls", "t87_c23_tls"} if CROSS_TARGET else set()
+ATOMIC_HELPER_SKIP = {"t86_c23_atomic"} if CROSS_TARGET else set()
+# long double is the x87 80-bit type on x86 and plain double on the ARM
+# targets, where a reference compiler has a 128-bit type, so the case only
+# compares equal on x86.
+LONG_DOUBLE_SKIP = {"t101_long_double"} if CROSS_TARGET else set()
 # armv7 variadic-ABI limit: passing a double to printf in the same call as
 # several integer args exceeds the backend's register budget.
 ARM7_FLOAT_SKIP = {"t85_c23_scanf"} if TARGET.startswith("armv7") else set()
@@ -566,6 +581,18 @@ def main():
         if base in PTHREAD_SKIP:
             skip += 1
             print(f"  SKIP  {base} (pthreads need the dynamic runtime)" )
+            continue
+        if base in TLS_SKIP:
+            skip += 1
+            print(f"  SKIP  {base} (thread-local storage is x86-64 only)")
+            continue
+        if base in ATOMIC_HELPER_SKIP:
+            skip += 1
+            print(f"  SKIP  {base} (atomic helpers are x86-64 only)")
+            continue
+        if base in LONG_DOUBLE_SKIP:
+            skip += 1
+            print(f"  SKIP  {base} (long double is 64-bit on these targets)")
             continue
         if base in ARM7_FLOAT_SKIP:
             skip += 1

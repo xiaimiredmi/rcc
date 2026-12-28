@@ -1185,11 +1185,15 @@ fn run(args: &[String]) -> Result<(), String> {
                     assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
                 // <stdatomic.h> operations are calls into the runtime, so when an
                 // object uses them it carries a local copy of the helpers: an
-                // outside linker then has everything it needs.
-                if obj
-                    .fixups
-                    .iter()
-                    .any(|f| f.sym.starts_with("__rcc_atomic_"))
+                // outside linker then has everything it needs.  The helpers are
+                // x86-64 machine code, so they are only folded in for that target;
+                // on i386/aarch64/armv7 the reference stays undefined and the
+                // link reports it instead of mixing in foreign instructions.
+                if o.abi == Abi::SysV
+                    && obj
+                        .fixups
+                        .iter()
+                        .any(|f| f.sym.starts_with("__rcc_atomic_"))
                 {
                     let extra = assembler::assemble(&runtime::atomic_asm_local(o.abi))
                         .map_err(|e| format!("atomics: {}", e))?;

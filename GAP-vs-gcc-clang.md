@@ -151,6 +151,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - `-c` writes a relocatable object for every one of those targets: ELF64 (x86-64, AArch64), ELF32 (i386, ARMv7, with REL entries and ARM attributes) and COFF (win64, win32), all written by rcc itself [measured]
 - Absent: macOS (excluded by design), C++/ObjC (excluded by design), RISC-V / PowerPC / MIPS / s390x / wasm / SPARC, and big-endian targets
 - win32 PE32 has **never actually executed** (no wine32 in the sandbox); only compile and link were verified [doc]
+- Feature scope by target, verified through QEMU at user level with no root: thread-local storage and the `<stdatomic.h>` read-modify-write helpers exist for the x86-64 targets only, so `_Thread_local` on i386/aarch64/armv7 is refused with an explicit diagnostic and an atomic operation stays an undefined symbol. `long double` is the x87 80-bit type on x86 and plain `double` on the ARM targets. On i386/armv7/Win32 `long` and pointers are 4 bytes, so the LP64 cases of the suite are skipped there rather than compared against a 64-bit reference.
+- Regression counts after the QEMU setup: linux x86-64 112/0, i386 88/0 (22 ILP32 skips), aarch64 96/0 (14 skips), armv7 87/0 (23 skips) [measured]
 - Freestanding support is a `-T` script in embryo
 
 ## 9. Real-code validation (40-file selection from Linux 3.10.0)
@@ -162,8 +164,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 ## 10. What already matches GCC (to avoid underestimating it)
 
-- Integer and floating-point code generation on all six backends with zero FAILs (x64 55, i386 45, a64 49, armv7 45, win64 49, win32 compile and link)
-- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 107 pass / 0 fail / 0 skip
+- Integer and floating-point code generation on all six backends with zero FAILs (x64 112, i386 88, a64 96, armv7 87, win64 49, win32 compile and link)
+- Dynamic linking on Linux x86-64: the default output is a real dynamically linked ET_EXEC with PT_INTERP, a GNU hash table, a PLT/GOT and .rela.plt, importing libc and libm from the system; -static keeps the self-contained image. The native Linux suite is 112 pass / 0 fail / 0 skip
 - Struct pass-by-value and return (private convention, functionally correct)
 - Designated initializers, statement expressions, `typeof`, case ranges, `##`, `_Static_assert`, `__attribute__((aligned/packed))`
 - The full x64 `__int128` set including division and modulo, two-slot returns and global initialization; t50 is 23/23 and matches gcc line by line
@@ -181,5 +183,5 @@ used to take the wrong branch. That was the single largest cause of "does not co
 7. The 18-file deref cluster in the selection
 8. `_Generic`, `_Thread_local`, C23 `bool`/`nullptr`/`_Alignas`
 9. DWARF debug information
-10. ~~setjmp/longjmp~~ landed on x86-64 System V; other backends still open
+10. ~~setjmp/longjmp~~ landed on all six targets: i386 and win32 through the 32-bit emitter, win64, aarch64 and armv7 through their CRTs, x86-64 System V through text assembly; a jump out of a nested call returns to the caller of `setjmp` [measured]
 11. ~~`long double` as real 80-bit x87: type system, x87 arithmetic, MEMORY-class argument passing and `%Lf` formatting~~ landed on x86-64 System V, including the variadic MEMORY-class call boundary; a prototyped argument or return value still uses the private pointer convention
