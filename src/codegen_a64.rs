@@ -534,6 +534,32 @@ impl CodegenA64 {
                         return Ok(());
                     }
                 }
+                // The destination slot must not be held on the stack across a
+                // call: setjmp can return a second time through longjmp and
+                // that slot is gone by then. A plain local or global address
+                // has no side effects, so it is computed after the call.
+                let stable_dest =
+                    matches!(lhs.kind, NodeKind::Local(_) | NodeKind::Global(_));
+                if stable_dest && matches!(rhs.kind, NodeKind::Call { .. }) {
+                    self.gen_expr(rhs)?;
+                    if lhs.ty.is_float() != rhs.ty.is_float() {
+                        self.cast_to(&lhs.ty, &rhs.ty)?;
+                    }
+                    if lhs.ty.is_float() {
+                        self.gen_addr(lhs)?;
+                        self.e.mov_reg(X1, X0);
+                    } else {
+                        self.push();
+                        self.gen_addr(lhs)?;
+                        self.e.mov_reg(X1, X0);
+                        self.pop(X0);
+                    }
+                    self.store(&lhs.ty)?;
+                    if lhs.ty.is_aggregate() {
+                        self.e.mov_reg(X0, X1);
+                    }
+                    return Ok(());
+                }
                 self.gen_addr(lhs)?;
                 self.push();
                 self.gen_expr(rhs)?;

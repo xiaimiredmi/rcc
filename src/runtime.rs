@@ -409,6 +409,43 @@ _exit:
   call *ExitProcess(%rip)
   hlt
 
+.globl setjmp
+setjmp:
+  mov %rbx, 0(%rcx)
+  mov %rbp, 8(%rcx)
+  mov %rdi, 16(%rcx)
+  mov %rsi, 24(%rcx)
+  mov %r12, 32(%rcx)
+  mov %r13, 40(%rcx)
+  mov %r14, 48(%rcx)
+  mov %r15, 56(%rcx)
+  mov %rsp, 64(%rcx)
+  mov (%rsp), %rax
+  mov %rax, 72(%rcx)
+  xor %eax, %eax
+  ret
+
+.globl longjmp
+longjmp:
+  mov 0(%rcx), %rbx
+  mov 8(%rcx), %rbp
+  mov 16(%rcx), %rdi
+  mov 24(%rcx), %rsi
+  mov 32(%rcx), %r12
+  mov 40(%rcx), %r13
+  mov 48(%rcx), %r14
+  mov 56(%rcx), %r15
+  mov 64(%rcx), %r11
+  mov 72(%rcx), %r10
+  mov %rdx, %rax
+  test %rax, %rax
+  jnz .L.wlj_nonzero
+  mov $1, %eax
+.L.wlj_nonzero:
+  lea 8(%r11), %rsp
+  push %r10
+  ret
+
 .globl __rcc_flush
 __rcc_flush:
   sub $40, %rsp

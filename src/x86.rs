@@ -725,6 +725,41 @@ pub fn crt() -> Result<Object, String> {
     e.label(".L.exit_hang");
     e.jmp(".L.exit_hang");
 
+    // setjmp(env): ebx, ebp, esi, edi, sp after the call, return address
+    e.label("setjmp");
+    e.global("setjmp");
+    e.load(EAX, ESP, 4, 4);
+    e.store(EBX, EAX, 0, 4);
+    e.store(EBP, EAX, 4, 4);
+    e.store(ESI, EAX, 8, 4);
+    e.store(EDI, EAX, 12, 4);
+    e.lea_esp(ECX, 4);
+    e.store(ECX, EAX, 16, 4);
+    e.load(ECX, ESP, 0, 4);
+    e.store(ECX, EAX, 20, 4);
+    e.mov_ri(EAX, 0);
+    e.ret();
+
+    // longjmp(env, val): restore the frame and return to the saved address
+    e.label("longjmp");
+    e.global("longjmp");
+    e.load(EAX, ESP, 4, 4);
+    e.load(EDX, ESP, 8, 4);
+    e.load(EBX, EAX, 0, 4);
+    e.load(EBP, EAX, 4, 4);
+    e.load(ESI, EAX, 8, 4);
+    e.load(EDI, EAX, 12, 4);
+    e.load(ECX, EAX, 16, 4);
+    e.load(EAX, EAX, 20, 4);
+    e.mov_rr(ESP, ECX);
+    e.push(EAX);
+    e.mov_rr(EAX, EDX);
+    e.test_self(EAX);
+    e.jcc(NE, ".L.lj_nonzero");
+    e.mov_ri(EAX, 1);
+    e.label(".L.lj_nonzero");
+    e.ret();
+
     // __sys_write(fd, buf, n)
     e.label("__sys_write");
     e.global("__sys_write");
@@ -1057,6 +1092,41 @@ pub fn crt_win32() -> Result<Object, String> {
     e.call("__rcc_Sleep");
     e.add_ri(ESP, 4);
     e.pop(EBP);
+    e.ret();
+
+    // setjmp(env): ebx, ebp, esi, edi, sp after the call, return address
+    e.label("setjmp");
+    e.global("setjmp");
+    e.load(EAX, ESP, 4, 4);
+    e.store(EBX, EAX, 0, 4);
+    e.store(EBP, EAX, 4, 4);
+    e.store(ESI, EAX, 8, 4);
+    e.store(EDI, EAX, 12, 4);
+    e.lea_esp(ECX, 4);
+    e.store(ECX, EAX, 16, 4);
+    e.load(ECX, ESP, 0, 4);
+    e.store(ECX, EAX, 20, 4);
+    e.mov_ri(EAX, 0);
+    e.ret();
+
+    // longjmp(env, val): restore the frame and return to the saved address
+    e.label("longjmp");
+    e.global("longjmp");
+    e.load(EAX, ESP, 4, 4);
+    e.load(EDX, ESP, 8, 4);
+    e.load(EBX, EAX, 0, 4);
+    e.load(EBP, EAX, 4, 4);
+    e.load(ESI, EAX, 8, 4);
+    e.load(EDI, EAX, 12, 4);
+    e.load(ECX, EAX, 16, 4);
+    e.load(EAX, EAX, 20, 4);
+    e.mov_rr(ESP, ECX);
+    e.push(EAX);
+    e.mov_rr(EAX, EDX);
+    e.test_self(EAX);
+    e.jcc(NE, ".L.lj_nonzero_w32");
+    e.mov_ri(EAX, 1);
+    e.label(".L.lj_nonzero_w32");
     e.ret();
 
     // __sys_write(fd, buf, n): go through the stdout handle + WriteFile (LIBC's

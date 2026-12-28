@@ -659,6 +659,34 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.mov_imm(R7, sys.exit as i64);
     e.svc(0);
 
+    // setjmp(r0 = env): r4..r11, sp, lr
+    e.label("setjmp");
+    e.global("setjmp");
+    for i in 0..8u32 {
+        e.str_ri(R4 + i, R0, 4 * i);
+    }
+    e.add_imm(R2, SP, 0);
+    e.str_ri(R2, R0, 32);
+    e.str_ri(LR, R0, 36);
+    e.mov_imm(R0, 0);
+    e.ret();
+
+    // longjmp(r0 = env, r1 = value)
+    e.label("longjmp");
+    e.global("longjmp");
+    for i in 0..8u32 {
+        e.ldr_ri(R4 + i, R0, 4 * i);
+    }
+    e.ldr_ri(R2, R0, 32);
+    e.ldr_ri(R3, R0, 36);
+    e.mov_reg(R0, R1);
+    e.cmp_zero(R0);
+    e.b(NE, ".L.a32_lj_nonzero");
+    e.mov_imm(R0, 1);
+    e.label(".L.a32_lj_nonzero");
+    e.mov_reg(SP, R2);
+    e.bx(R3);
+
     e.label("__sys_write");
     e.global("__sys_write");
     e.mov_imm(R7, sys.write as i64);

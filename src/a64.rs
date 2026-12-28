@@ -650,6 +650,36 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.mov_imm(X8, sys.exit as i64);
     e.svc();
 
+    // setjmp(x0 = env): x19..x28, x29, x30, sp
+    e.label("setjmp");
+    e.global("setjmp");
+    for i in 0..10u32 {
+        e.str_x(19 + i, X0, 8 * i);
+    }
+    e.str_x(X29, X0, 80);
+    e.str_x(X30, X0, 88);
+    e.add_imm(X1, SP, 0);
+    e.str_x(X1, X0, 96);
+    e.mov_imm(X0, 0);
+    e.ret();
+
+    // longjmp(x0 = env, x1 = value)
+    e.label("longjmp");
+    e.global("longjmp");
+    for i in 0..10u32 {
+        e.ldr_x(19 + i, X0, 8 * i);
+    }
+    e.ldr_x(X29, X0, 80);
+    e.ldr_x(X30, X0, 88);
+    e.ldr_x(X2, X0, 96);
+    e.mov_reg(X0, X1);
+    e.cmp_zero(X0);
+    e.b_cond(NE, ".L.a64_lj_nonzero");
+    e.mov_imm(X0, 1);
+    e.label(".L.a64_lj_nonzero");
+    e.add_imm(SP, X2, 0);
+    e.ret();
+
     // __rcc_vla(x0 = bytes): reserve the rounded size on the stack and return
     // the new stack pointer
     e.label("__sys_write");

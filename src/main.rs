@@ -308,6 +308,118 @@ fn sys_include_dir() -> PathBuf {
     PathBuf::from("/usr/share/rcc/include")
 }
 
+/// Split a search-path environment variable into directories. The separator is
+/// the platform one, so a Windows PATH-style list works there and a colon list
+/// works on Unix.
+fn split_path_list(var: &str) -> Vec<PathBuf> {
+    let value = match std::env::var(var) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    value
+        .split(sep)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Header directories that belong to the host rather than to rcc: the search
+/// list exported by the environment (`CPATH`, `C_INCLUDE_PATH`, `INCLUDE`) plus
+/// the conventional system locations. They are searched after rcc's own
+/// headers, so `<stdio.h>` still comes from rcc while a header rcc does not
+/// carry, such as `<zlib.h>`, can be found on a machine that has it.
+///
+/// This is also why rcc does not need another compiler to be installed: an
+/// SDK that merely shipped headers (a Windows SDK, a distribution's libc-dev)
+/// is enough for the include search, and `INCLUDE` from `vcvars64.bat` is
+/// honoured when a full Visual Studio environment is present.
+fn system_include_dirs(abi: Abi) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if p.is_dir() {
+            let dup = out.iter().any(|q| q == &p);
+            if !dup {
+                out.push(p);
+            }
+        }
+    };
+    for var in ["CPATH", "C_INCLUDE_PATH", "RCC_SYSTEM_INCLUDE", "INCLUDE"] {
+        for p in split_path_list(var) {
+            add(p);
+        }
+    }
+    if matches!(abi, Abi::Win64 | Abi::Win32) {
+        for p in windows_sdk_include_dirs() {
+            add(p);
+        }
+    } else {
+        for p in [
+            "/usr/local/include",
+            "/usr/include",
+            "/usr/include/x86_64-linux-gnu",
+            "/usr/include/aarch64-linux-gnu",
+            "/usr/include/arm-linux-gnueabihf",
+            "/usr/include/i386-linux-gnu",
+        ] {
+            add(PathBuf::from(p));
+        }
+    }
+    out
+}
+
+/// Newest-first probe of the two header trees a Visual Studio / Windows SDK
+/// install leaves behind (MSVC's own C++/C headers and the UCRT/UM headers).
+/// Everything here is optional: a machine without either simply searches fewer
+/// directories.
+fn windows_sdk_include_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|q| q == &p) {
+            out.push(p);
+        }
+    };
+    let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .map(PathBuf::from)
+        .collect();
+    for root in &roots {
+        for ed in ["Community", "Professional", "Enterprise", "BuildTools", "Preview"] {
+            for year in ["2022", "2019"] {
+                let msvc = root
+                    .join("Microsoft Visual Studio")
+                    .join(year)
+                    .join(ed)
+                    .join("VC")
+                    .join("Tools")
+                    .join("MSVC");
+                if let Ok(rd) = std::fs::read_dir(&msvc) {
+                    let mut vers: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+                    vers.sort();
+                    vers.reverse();
+                    for v in vers {
+                        push(v.join("include"));
+                    }
+                }
+            }
+        }
+        let kits = root.join("Windows Kits").join("10").join("Include");
+        if let Ok(rd) = std::fs::read_dir(&kits) {
+            let mut vers: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            vers.sort();
+            vers.reverse();
+            for v in vers {
+                for sub in ["ucrt", "shared", "um", "winrt"] {
+                    push(v.join(sub));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn base_name(p: &str) -> String {
     let path = Path::new(p);
     path.file_stem()
@@ -831,6 +943,13 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut include_dirs = o.include_dirs.clone();
     let sys_inc = sys_include_dir();
     include_dirs.push(sys_inc.clone());
+    // The host's own header trees come last, so rcc's headers always win and a
+    // missing header can still be satisfied by an SDK that happens to be there.
+    for d in system_include_dirs(o.abi) {
+        if !include_dirs.iter().any(|q| q == &d) {
+            include_dirs.push(d);
+        }
+    }
     if std::env::var("RCC_AS").is_ok() || std::env::var("RCC_CC").is_ok() {
         o.internal = false;
     }

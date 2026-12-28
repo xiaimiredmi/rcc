@@ -1477,6 +1477,42 @@ impl Codegen {
                         return Ok(());
                     }
                 }
+                // A destination kept in a stack slot across a call is not
+                // re-executable: after setjmp returns a second time (via
+                // longjmp) that slot has been reused by the call. The address
+                // of a plain local or global has no side effects, so for a
+                // call on the right-hand side it is computed afterwards and
+                // nothing is left on the stack across the call.
+                let stable_dest =
+                    matches!(lhs.kind, NodeKind::Local(_) | NodeKind::Global(_));
+                if stable_dest && matches!(rhs.kind, NodeKind::Call { .. }) {
+                    self.gen_expr(rhs)?;
+                    if lhs.ty.is_float() != rhs.ty.is_float()
+                        || lhs.ty.is_long_double()
+                        || rhs.ty.is_long_double()
+                        || lhs.ty.is_int128()
+                        || rhs.ty.is_int128()
+                    {
+                        self.cast_to(&lhs.ty, &rhs.ty)?;
+                    }
+                    if lhs.ty.is_float() {
+                        self.gen_addr(lhs)?;
+                        self.w("  mov %rax, %rdi");
+                    } else {
+                        self.w("  mov %rax, %r11");
+                        self.gen_addr(lhs)?;
+                        self.w("  mov %rax, %rdi");
+                        self.w("  mov %r11, %rax");
+                    }
+                    if let Some(bw) = lhs.ty.bitint_width() {
+                        self.trunc_bitint(bw, !lhs.ty.is_unsigned());
+                    }
+                    self.store(&lhs.ty)?;
+                    if lhs.ty.is_byref() {
+                        self.w("  mov %rdi, %rax");
+                    }
+                    return Ok(());
+                }
                 self.gen_addr(lhs)?;
                 self.push();
                 self.gen_expr(rhs)?;
