@@ -3035,7 +3035,10 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
             let src = format!("{}\n{}", CRT_SYSV, ATOMIC_SYSV_ASM);
             assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
         }
-        Abi::Win64 => assembler::assemble(CRT_WIN).map_err(|e| format!("runtime crt0: {}", e))?,
+        Abi::Win64 => {
+            let src = format!("{}\n{}", CRT_WIN, ATOMIC_WIN64_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
         Abi::A64 => a64::crt().map_err(|e| format!("runtime crt0 (a64): {}", e))?,
         Abi::Darwin => {
             let src = crt_macho_x64();
@@ -3364,6 +3367,153 @@ __rcc_atomic_fence:
   ret
 "#;
 
+/// The same atomic operations for the Windows x64 calling convention: the
+/// pointer arrives in %rcx, the value in %rdx and the replacement value in %r8.
+/// Only volatile registers are touched, so no save area is needed either.
+const ATOMIC_WIN64_ASM: &str = r#"
+.text
+.globl __rcc_atomic_add64
+__rcc_atomic_add64:
+  mov (%rcx), %rax
+.Lwatom_a64:
+  mov %rax, %r9
+  add %rdx, %r9
+  lock cmpxchg %r9, (%rcx)
+  jne .Lwatom_a64
+  ret
+
+.globl __rcc_atomic_add32
+__rcc_atomic_add32:
+  mov (%rcx), %eax
+.Lwatom_a32:
+  mov %eax, %r9d
+  add %edx, %r9d
+  lock cmpxchg %r9d, (%rcx)
+  jne .Lwatom_a32
+  ret
+
+.globl __rcc_atomic_sub64
+__rcc_atomic_sub64:
+  mov (%rcx), %rax
+.Lwatom_s64:
+  mov %rax, %r9
+  sub %rdx, %r9
+  lock cmpxchg %r9, (%rcx)
+  jne .Lwatom_s64
+  ret
+
+.globl __rcc_atomic_sub32
+__rcc_atomic_sub32:
+  mov (%rcx), %eax
+.Lwatom_s32:
+  mov %eax, %r9d
+  sub %edx, %r9d
+  lock cmpxchg %r9d, (%rcx)
+  jne .Lwatom_s32
+  ret
+
+.globl __rcc_atomic_or64
+__rcc_atomic_or64:
+  mov (%rcx), %rax
+.Lwatom_o64:
+  mov %rax, %r9
+  or %rdx, %r9
+  lock cmpxchg %r9, (%rcx)
+  jne .Lwatom_o64
+  ret
+
+.globl __rcc_atomic_or32
+__rcc_atomic_or32:
+  mov (%rcx), %eax
+.Lwatom_o32:
+  mov %eax, %r9d
+  or %edx, %r9d
+  lock cmpxchg %r9d, (%rcx)
+  jne .Lwatom_o32
+  ret
+
+.globl __rcc_atomic_and64
+__rcc_atomic_and64:
+  mov (%rcx), %rax
+.Lwatom_n64:
+  mov %rax, %r9
+  and %rdx, %r9
+  lock cmpxchg %r9, (%rcx)
+  jne .Lwatom_n64
+  ret
+
+.globl __rcc_atomic_and32
+__rcc_atomic_and32:
+  mov (%rcx), %eax
+.Lwatom_n32:
+  mov %eax, %r9d
+  and %edx, %r9d
+  lock cmpxchg %r9d, (%rcx)
+  jne .Lwatom_n32
+  ret
+
+.globl __rcc_atomic_xor64
+__rcc_atomic_xor64:
+  mov (%rcx), %rax
+.Lwatom_x64:
+  mov %rax, %r9
+  xor %rdx, %r9
+  lock cmpxchg %r9, (%rcx)
+  jne .Lwatom_x64
+  ret
+
+.globl __rcc_atomic_xor32
+__rcc_atomic_xor32:
+  mov (%rcx), %eax
+.Lwatom_x32:
+  mov %eax, %r9d
+  xor %edx, %r9d
+  lock cmpxchg %r9d, (%rcx)
+  jne .Lwatom_x32
+  ret
+
+.globl __rcc_atomic_xchg64
+__rcc_atomic_xchg64:
+  mov %rdx, %rax
+  lock xchg %rax, (%rcx)
+  ret
+
+.globl __rcc_atomic_xchg32
+__rcc_atomic_xchg32:
+  mov %edx, %eax
+  lock xchg %eax, (%rcx)
+  ret
+
+.globl __rcc_atomic_cas64
+__rcc_atomic_cas64:
+  mov (%rdx), %rax
+  lock cmpxchg %r8, (%rcx)
+  je .Lwatom_c64
+  mov %rax, (%rdx)
+  xor %eax, %eax
+  ret
+.Lwatom_c64:
+  mov $1, %eax
+  ret
+
+.globl __rcc_atomic_cas32
+__rcc_atomic_cas32:
+  mov (%rdx), %eax
+  lock cmpxchg %r8d, (%rcx)
+  je .Lwatom_c32
+  mov %eax, (%rdx)
+  xor %eax, %eax
+  ret
+.Lwatom_c32:
+  mov $1, %eax
+  ret
+
+.globl __rcc_atomic_fence
+__rcc_atomic_fence:
+  mfence
+  ret
+"#;
+
 /// Object fragments for a dynamically linked SysV program: the codegen helper
 /// routines only, no C library.
 pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {    if abi != Abi::SysV {
@@ -3390,9 +3540,13 @@ pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {    if abi != Abi::SysV
 /// The atomic helpers without their `.globl` lines: a `-c` object that uses
 /// <stdatomic.h> carries its own local copy, so an outside linker can resolve
 /// the calls and two such objects never clash.
-pub fn atomic_asm_local() -> String {
-    ATOMIC_SYSV_ASM
-        .lines()
+pub fn atomic_asm_local(abi: Abi) -> String {
+    let src = if abi == Abi::Win64 {
+        ATOMIC_WIN64_ASM
+    } else {
+        ATOMIC_SYSV_ASM
+    };
+    src.lines()
         .filter(|l| !l.starts_with(".globl __rcc_atomic_"))
         .collect::<Vec<&str>>()
         .join("\n")

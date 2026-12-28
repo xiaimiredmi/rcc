@@ -205,6 +205,17 @@ helpers. The same release makes the `.c` suffix optional
 (any input that is not `.o`, `.a` or `.s` is compiled as C) and prints
 file-system errors in English regardless of the console language.
 
+`-c` on the Windows target no longer shells out to an assembler: the builtin
+assembler feeds a COFF writer, so the object is written by rcc itself (section
+symbols with section definitions, `IMAGE_REL_AMD64_REL32`, `ADDR64` and `ADDR32`
+relocations, `.bss` carried as size only). These objects link and run with both
+`link.exe` and `lld-link`, from an object produced on Windows or cross-produced
+on Linux with `--target=windows`. The atomic helpers also exist for the Windows
+x64 calling convention (`%rcx`, `%rdx`, `%r8`), which fixes `<stdatomic.h>`
+there: before, the helpers only followed System V, so a Windows program using
+atomics failed to link, and an object that carried a local copy called a helper
+that read the wrong registers.
+
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and
@@ -517,7 +528,9 @@ These are known and tracked:
   is why it is about 1.4 KB larger than a plain object.
 * Atomics are lock-free for int- and long-sized objects; `atomic_fetch_*` and
   `atomic_compare_exchange_*` are `lock cmpxchg` loops, so a plain `++` on a
-  shared counter is still a race — use the atomic types.
+  shared counter is still a race — use the atomic types. The helpers exist for
+  both x86-64 ABIs (System V and Windows), and a `-c` object for either target
+  carries the matching copy.
 * `typeof_unqual` and `#embed` are not implemented.
 * `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
 * Bit-fields wider than their base type are rejected rather than truncated.

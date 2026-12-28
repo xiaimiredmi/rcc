@@ -1011,7 +1011,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 continue;
             }
 
-            // Built-in assembler + built-in ELF object writer: -c also needs no external as
+            // Built-in assembler plus the built-in object writers: -c needs no
+            // external assembler on either x86-64 target
             if o.internal && o.emit == Emit::Object && o.abi == Abi::SysV {
                 let mut obj =
                     assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
@@ -1023,7 +1024,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .iter()
                     .any(|f| f.sym.starts_with("__rcc_atomic_"))
                 {
-                    let extra = assembler::assemble(&runtime::atomic_asm_local())
+                    let extra = assembler::assemble(&runtime::atomic_asm_local(o.abi))
                         .map_err(|e| format!("atomics: {}", e))?;
                     link::absorb_text(&mut obj, extra);
                 }
@@ -1034,6 +1035,30 @@ fn run(args: &[String]) -> Result<(), String> {
                 link::write_rel_elf(&obj, &dest)?;
                 if o.verbose {
                     eprintln!("rcc: wrote {} (builtin ET_REL)", dest);
+                }
+                continue;
+            }
+
+            // Same path for the Windows target: emit a COFF object ourselves
+            if o.internal && o.emit == Emit::Object && o.abi == Abi::Win64 {
+                let mut obj =
+                    assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
+                if obj
+                    .fixups
+                    .iter()
+                    .any(|f| f.sym.starts_with("__rcc_atomic_"))
+                {
+                    let extra = assembler::assemble(&runtime::atomic_asm_local(o.abi))
+                        .map_err(|e| format!("atomics: {}", e))?;
+                    link::absorb_text(&mut obj, extra);
+                }
+                let dest = o
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| replace_ext(input, "o"));
+                link::write_rel_coff(&obj, &dest)?;
+                if o.verbose {
+                    eprintln!("rcc: wrote {} (builtin COFF)", dest);
                 }
                 continue;
             }

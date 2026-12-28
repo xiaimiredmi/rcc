@@ -2170,3 +2170,241 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// COFF relocatable object writer, x86-64 only: it lets `-c` work on a Windows
+/// host and for the Windows target without spawning an external assembler.
+pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
+    if !obj.tdata.is_empty() || !obj.tbss.is_empty() {
+        return Err("thread-local storage is not supported in COFF objects".to_string());
+    }
+    const MACHINE_AMD64: u16 = 0x8664;
+    const CH_TEXT: u32 = 0x6050_0020;
+    const CH_RDATA: u32 = 0x4050_0040;
+    const CH_DATA: u32 = 0xc050_0040;
+    const CH_BSS: u32 = 0xc050_0080;
+    const REL32: u16 = 0x0004;
+    const ADDR64: u16 = 0x0001;
+    const ADDR32: u16 = 0x0002;
+
+    fn coff_name8(name: &str, strtab: &mut Vec<u8>) -> [u8; 8] {
+        let mut n = [0u8; 8];
+        if name.len() <= 8 {
+            n[..name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            let off = strtab.len() as u32 + 4;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            let s = format!("/{}", off);
+            n[..s.len()].copy_from_slice(s.as_bytes());
+        }
+        n
+    }
+
+    fn shnum(plan: &[(u8, &'static str, u32, Vec<u8>, u32)], sec: u8) -> i16 {
+        plan.iter()
+            .position(|p| p.0 == sec)
+            .map(|i| i as i16 + 1)
+            .unwrap_or(0)
+    }
+
+    let all: [(u8, &'static str, u32, Vec<u8>, u32); 4] = [
+        (SEC_TEXT, ".text", CH_TEXT, obj.text.clone(), 0),
+        (SEC_RODATA, ".rdata", CH_RDATA, obj.rodata.clone(), 0),
+        (SEC_DATA, ".data", CH_DATA, obj.data.clone(), 0),
+        (SEC_BSS, ".bss", CH_BSS, Vec::new(), obj.bss.len() as u32),
+    ];
+    let mut plan: Vec<(u8, &'static str, u32, Vec<u8>, u32)> = Vec::new();
+    for (sec, name, ch, body, size) in all.into_iter() {
+        let sz = if sec == SEC_BSS { size } else { body.len() as u32 };
+        let used = sec == SEC_TEXT
+            || sz > 0
+            || obj.labels.values().any(|(s, _)| *s == sec)
+            || obj.fixups.iter().any(|f| f.sec == sec);
+        if !used {
+            continue;
+        }
+        plan.push((sec, name, ch, body, sz));
+    }
+    if plan.is_empty() {
+        return Err("nothing to write into the object file".to_string());
+    }
+
+    let mut strtab: Vec<u8> = Vec::new();
+    let mut entries: Vec<[u8; 18]> = Vec::new();
+    let mut idx: BTreeMap<String, u32> = BTreeMap::new();
+    let mut relocs: Vec<Vec<(u32, u32, u16)>> = vec![Vec::new(); plan.len()];
+
+    // one section symbol per section, each carrying a section definition record
+    for (i, (sec, name, _ch, _body, size)) in plan.iter().enumerate() {
+        let nrel = obj
+            .fixups
+            .iter()
+            .filter(|f| f.sec == *sec && f.kind != FixKind::TpOff32)
+            .count() as u16;
+        let mut e = [0u8; 18];
+        e[..8].copy_from_slice(&coff_name8(name, &mut strtab));
+        e[12..14].copy_from_slice(&((i as i16) + 1).to_le_bytes());
+        e[16] = 3;
+        e[17] = 1;
+        entries.push(e);
+        let mut aux = [0u8; 18];
+        aux[0..4].copy_from_slice(&size.to_le_bytes());
+        aux[4..6].copy_from_slice(&nrel.to_le_bytes());
+        aux[12..14].copy_from_slice(&((i as i16) + 1).to_le_bytes());
+        entries.push(aux);
+    }
+
+    let mut locals: Vec<(&String, u8, u64)> = Vec::new();
+    let mut globals: Vec<(&String, u8, u64)> = Vec::new();
+    for (name, (sec, off)) in obj.labels.iter() {
+        if obj.globals.contains(name) {
+            globals.push((name, *sec, *off));
+        } else {
+            locals.push((name, *sec, *off));
+        }
+    }
+    let mut undef: Vec<&String> = obj
+        .fixups
+        .iter()
+        .filter(|f| !obj.labels.contains_key(&f.sym))
+        .map(|f| &f.sym)
+        .collect();
+    undef.sort();
+    undef.dedup();
+
+    for (name, sec, off) in locals.iter().chain(globals.iter()) {
+        let class = if obj.globals.contains(*name) { 2 } else { 3 };
+        let ty = if *sec == SEC_TEXT { 0x20u16 } else { 0 };
+        let at = entries.len() as u32;
+        let mut e = [0u8; 18];
+        e[..8].copy_from_slice(&coff_name8(name, &mut strtab));
+        e[8..12].copy_from_slice(&(*off as u32).to_le_bytes());
+        e[12..14].copy_from_slice(&shnum(&plan, *sec).to_le_bytes());
+        e[14..16].copy_from_slice(&ty.to_le_bytes());
+        e[16] = class;
+        entries.push(e);
+        idx.insert((*name).clone(), at);
+    }
+    for name in undef.iter() {
+        let at = entries.len() as u32;
+        let mut e = [0u8; 18];
+        e[..8].copy_from_slice(&coff_name8(name, &mut strtab));
+        e[16] = 2;
+        entries.push(e);
+        idx.insert((*name).clone(), at);
+    }
+
+    for f in obj.fixups.iter() {
+        let si = match idx.get(&f.sym) {
+            Some(v) => *v,
+            None => return Err(format!("internal: missing symbol '{}'", f.sym)),
+        };
+        let ty = match f.kind {
+            FixKind::Pc32 | FixKind::Plt32 => REL32,
+            FixKind::Abs64 => ADDR64,
+            FixKind::Abs32 => ADDR32,
+            _ => {
+                return Err(format!(
+                    "relocation for '{}' is not supported in a COFF object",
+                    f.sym
+                ))
+            }
+        };
+        let slot = match plan.iter().position(|p| p.0 == f.sec) {
+            Some(i) => i,
+            None => return Err("relocation in a section that cannot hold one".to_string()),
+        };
+        // COFF keeps the addend in the field itself; a REL32 counts from the end
+        // of the four-byte field, which is exactly how the fixup addend is defined
+        let buf: &mut Vec<u8> = &mut plan[slot].3;
+        let o = f.off as usize;
+        if ty == ADDR64 {
+            if o + 8 > buf.len() {
+                return Err("reloc out of range".to_string());
+            }
+            buf[o..o + 8].copy_from_slice(&f.addend.to_le_bytes());
+        } else {
+            let v = match i32::try_from(f.addend) {
+                Ok(v) => v,
+                Err(_) => return Err("reloc addend out of range".to_string()),
+            };
+            if o + 4 > buf.len() {
+                return Err("reloc out of range".to_string());
+            }
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        if f.kind != FixKind::TpOff32 {
+            relocs[slot].push((f.off as u32, si, ty));
+        }
+    }
+
+    let pad4 = |f: &mut Vec<u8>| {
+        while f.len() % 4 != 0 {
+            f.push(0);
+        }
+    };
+
+    let mut file: Vec<u8> = vec![0u8; 20 + 40 * plan.len()];
+    let mut raw_off = vec![0u32; plan.len()];
+    for i in 0..plan.len() {
+        if plan[i].0 == SEC_BSS {
+            continue;
+        }
+        pad4(&mut file);
+        raw_off[i] = file.len() as u32;
+        let body = plan[i].3.clone();
+        file.extend_from_slice(&body);
+    }
+    let mut rel_off = vec![0u32; plan.len()];
+    for i in 0..plan.len() {
+        if relocs[i].is_empty() {
+            continue;
+        }
+        pad4(&mut file);
+        rel_off[i] = file.len() as u32;
+        relocs[i].sort_by_key(|r| r.0);
+        for (va, si, ty) in relocs[i].iter() {
+            file.extend_from_slice(&va.to_le_bytes());
+            file.extend_from_slice(&si.to_le_bytes());
+            file.extend_from_slice(&ty.to_le_bytes());
+        }
+    }
+    pad4(&mut file);
+    let ptr_sym = file.len() as u32;
+    let nsym = entries.len() as u32;
+    for e in entries.iter() {
+        file.extend_from_slice(e);
+    }
+    let strtab_len = strtab.len() as u32 + 4;
+    file.extend_from_slice(&strtab_len.to_le_bytes());
+    file.extend_from_slice(&strtab);
+
+    file[0..2].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+    file[2..4].copy_from_slice(&(plan.len() as u16).to_le_bytes());
+    file[4..8].copy_from_slice(&0u32.to_le_bytes());
+    file[8..12].copy_from_slice(&ptr_sym.to_le_bytes());
+    file[12..16].copy_from_slice(&nsym.to_le_bytes());
+    file[16..18].copy_from_slice(&0u16.to_le_bytes());
+    file[18..20].copy_from_slice(&0u16.to_le_bytes());
+
+    for (i, (sec, name, ch, _body, size)) in plan.iter().enumerate() {
+        let base = 20 + i * 40;
+        let mut nm = [0u8; 8];
+        let n = name.len().min(8);
+        nm[..n].copy_from_slice(&name.as_bytes()[..n]);
+        file[base..base + 8].copy_from_slice(&nm);
+        file[base + 8..base + 12].copy_from_slice(&0u32.to_le_bytes());
+        file[base + 12..base + 16].copy_from_slice(&0u32.to_le_bytes());
+        file[base + 16..base + 20].copy_from_slice(&size.to_le_bytes());
+        let praw = if *sec == SEC_BSS { 0 } else { raw_off[i] };
+        file[base + 20..base + 24].copy_from_slice(&praw.to_le_bytes());
+        file[base + 24..base + 28].copy_from_slice(&rel_off[i].to_le_bytes());
+        file[base + 28..base + 32].copy_from_slice(&0u32.to_le_bytes());
+        file[base + 32..base + 34].copy_from_slice(&(relocs[i].len() as u16).to_le_bytes());
+        file[base + 34..base + 36].copy_from_slice(&0u16.to_le_bytes());
+        file[base + 36..base + 40].copy_from_slice(&ch.to_le_bytes());
+    }
+
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
+    Ok(())
+}

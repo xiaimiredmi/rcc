@@ -38,7 +38,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 **C11**
 - `_Generic`: implemented (type selection plus default; the controlling expression is not evaluated; arrays and functions decay) [measured]
-- `_Atomic`: swallowed as a qualifier with no atomic semantics; `<stdatomic.h>` now provides real operations (fetch_add/sub/or/and/xor, exchange, compare_exchange and flag are `lock cmpxchg` loops, fences are `mfence`), so int- and long-sized atomics are usable from several threads; `memory_order` is accepted and treated as sequentially consistent [measured]
+- `_Atomic`: swallowed as a qualifier with no atomic semantics; `<stdatomic.h>` now provides real operations (fetch_add/sub/or/and/xor, exchange, compare_exchange and flag are `lock cmpxchg` loops, fences are `mfence`), so int- and long-sized atomics are usable from several threads; the helpers follow both x86-64 calling conventions (System V and Windows); `memory_order` is accepted and treated as sequentially consistent [measured]
 - `_Thread_local` / `__thread`: real ELF TLS on x86-64 System V (`.tdata`/`.tbss`, `@tpoff`, `PT_TLS`, `arch_prctl(ARCH_SET_FS)` in crt0), offsets equal to what `ld` derives; `-c` objects carry `SHF_TLS` sections and `R_X86_64_TPOFF32`, so gcc can link them; blocked with E0400 on the other backends [measured]
 - `_Complex` / `<complex.h>`: absent [audit]
 - `_Static_assert`: supported
