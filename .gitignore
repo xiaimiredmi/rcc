@@ -6,3 +6,6 @@ dist/win32/
 dist/linux/
 dist/termux/
 !dist/*.zip
+
+# scratch output written by test programs run from the repository root
+tests/stud
