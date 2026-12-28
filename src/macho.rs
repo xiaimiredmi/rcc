@@ -281,7 +281,7 @@ pub fn write_macho(m: &Merged, entry: &str, out: &str, aarch64: bool) -> Result<
     }
     file.extend_from_slice(&data);
 
-    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

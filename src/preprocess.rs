@@ -130,7 +130,7 @@ impl Preprocessor {
 
     fn load(&self, path: &Path) -> Result<Vec<Token>, String> {
         let src = fs::read_to_string(path)
-            .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+            .map_err(|e| format!("cannot read '{}': {}", path.display(), crate::io_text(&e)))?;
         tokenize(&src, &path.display().to_string())
     }
 

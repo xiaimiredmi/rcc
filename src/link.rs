@@ -557,7 +557,7 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
         file[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
     }
 
-    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -688,7 +688,7 @@ pub fn write_elf32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     }
     file.extend_from_slice(&data);
 
-    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -830,7 +830,7 @@ pub fn write_elf_arm32(m: &Merged, entry: &str, out: &str) -> Result<(), String>
     }
     file.extend_from_slice(&data);
 
-    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1159,7 +1159,7 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         f.push(0);
     }
 
-    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     Ok(())
 }
 
@@ -1374,7 +1374,7 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         f.push(0);
     }
 
-    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     Ok(())
 }
 
@@ -1590,7 +1590,7 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     f[60..62].copy_from_slice(&(sh.len() as u16).to_le_bytes()); // e_shnum
     f[62..64].copy_from_slice(&7u16.to_le_bytes()); // e_shstrndx
 
-    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     Ok(())
 }
 
@@ -2056,7 +2056,7 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
         file[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
         file[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
     }
-    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, e))?;
+    std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

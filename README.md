@@ -63,7 +63,9 @@ rcc --target=armv7 app.c        # 32-bit ARM ELF
 
 The `.c` suffix is optional: an input is C source unless it is an object
 (`.o`), an archive (`.a`) or assembly (`.s`), so `rcc hello`, `rcc hello.txt`
-and `rcc hello.c` all compile the same file.
+and `rcc hello.c` all compile the same file. File-system errors are printed in
+English whatever the console language is (`cannot read 'nosuch': NotFound (os
+error 2)`), so a localized Windows never puts its own text into the output.
 
 > **PowerShell note:** Windows PowerShell does not search the current directory
 > for executables, so run a freshly built program as `.\a.exe` (or `.\c.exe`).
@@ -196,7 +198,9 @@ rwlock, attr, barrier), `<errno.h>` routes `errno` through
 `lock cmpxchg` loops in the runtime, so four threads can share a counter
 without a mutex and each thread keeps its own TLS block. `-static` still has
 no threads and says so; the regression suite is 111 cases (t104 tiles TLS,
-t105 pthreads, t106 atomics).
+t105 pthreads, t106 atomics). The same release makes the `.c` suffix optional
+(any input that is not `.o`, `.a` or `.s` is compiled as C) and prints
+file-system errors in English regardless of the console language.
 
 ## Kernel compatibility (3.x)
 

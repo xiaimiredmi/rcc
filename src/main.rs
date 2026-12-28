@@ -322,6 +322,16 @@ fn replace_ext(p: &str, ext: &str) -> String {
         .to_string()
 }
 
+/// Report an OS error in English whatever the console language is: the message
+/// the system would localize is replaced by the error kind and the raw code, so
+/// a non-English Windows locale never puts its own text into rcc output.
+pub fn io_text(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("{:?} (os error {})", e.kind(), code),
+        None => format!("{:?}", e.kind()),
+    }
+}
+
 fn dep_rule(target: &str, input: &str, included: &[String], mm: bool, sys_dir: &Path) -> String {
     let mut parts: Vec<String> = vec![input.to_string()];
     for inc in included {
@@ -430,7 +440,7 @@ fn run_cmd(mut cmd: Command, verbose: bool) -> Result<(), String> {
     if verbose {
         eprintln!("+ {:?}", cmd);
     }
-    let out = cmd.output().map_err(|e| format!("failed to spawn: {}", e))?;
+    let out = cmd.output().map_err(|e| format!("failed to spawn: {}", io_text(&e)))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -592,7 +602,7 @@ fn run_fix(args: &[String], json: bool) -> Result<(), String> {
     loop {
         rounds += 1;
         let mut src = std::fs::read_to_string(&file)
-            .map_err(|e| format!("cannot read {}: {}", file, e))?;
+            .map_err(|e| format!("cannot read {}: {}", file, io_text(&e)))?;
         match run(args) {
             Ok(()) => {
                 if !json {
@@ -615,7 +625,7 @@ fn run_fix(args: &[String], json: bool) -> Result<(), String> {
                             eprintln!("rcc: fix: {}", what);
                         }
                         std::fs::write(&file, fixed)
-                            .map_err(|e| format!("cannot write {}: {}", file, e))?;
+                            .map_err(|e| format!("cannot write {}: {}", file, io_text(&e)))?;
                         src.clear();
                     }
                     None => {
@@ -906,7 +916,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     Some(p) if c_count > 1 => {
                         return Err("-E with -o is only valid for a single input".to_string())
                     }
-                    Some(p) => std::fs::write(p, text).map_err(|e| e.to_string())?,
+                    Some(p) => std::fs::write(p, text).map_err(|e| io_text(&e))?,
                     None => print!("{}", text),
                 }
                 continue;
@@ -989,7 +999,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if o.emit == Emit::Asm {
                 let dest = o.output.clone().unwrap_or_else(|| replace_ext(input, "s"));
                 let text = asmstyle::convert(&asm, o.abi, &program);
-                std::fs::write(&dest, &text).map_err(|e| e.to_string())?;
+                std::fs::write(&dest, &text).map_err(|e| io_text(&e))?;
                 last_asm = Some(dest);
                 continue;
             }
@@ -1018,7 +1028,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
             tmp_seq += 1;
             let sfile = tmp.join(format!("rcc-{}-{}.s", pid, tmp_seq));
-            std::fs::write(&sfile, &asm).map_err(|e| e.to_string())?;
+            std::fs::write(&sfile, &asm).map_err(|e| io_text(&e))?;
 
             let obj = if o.emit == Emit::Object {
                 o.output
@@ -1041,7 +1051,7 @@ fn run(args: &[String]) -> Result<(), String> {
             objects.push(input.clone());
         } else if is_asm {
             if o.internal && o.emit == Emit::Link {
-                let src = std::fs::read_to_string(input).map_err(|e| e.to_string())?;
+                let src = std::fs::read_to_string(input).map_err(|e| io_text(&e))?;
                 let obj = assembler::assemble(&src).map_err(|e| format!("{}: {}", input, e))?;
                 int_objs.push(obj);
                 continue;
@@ -1078,7 +1088,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if o.deps == DepsMode::MD || o.deps == DepsMode::MMD {
         for (input, rule) in &deps_rules {
             let dfile = replace_ext(input, "d");
-            std::fs::write(&dfile, rule).map_err(|e| format!("cannot write '{}': {}", dfile, e))?;
+            std::fs::write(&dfile, rule).map_err(|e| format!("cannot write '{}': {}", dfile, io_text(&e)))?;
         }
     }
 
