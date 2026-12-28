@@ -500,6 +500,50 @@ stays freestanding.
   functions.
 * Linker: multi-file programs, static archives, `-l`/`-L`, symbol resolution,
   relocations for all supported targets.
+* `setjmp`/`longjmp`: implemented in the runtime for every target, so a jump
+  out of a nested call returns to the frame that called `setjmp`, with the
+  value `longjmp` passed (`0` becomes `1`). The compiler keeps no assignment
+  destination on the stack across a call, which is what makes the second
+  return re-entrant: `int v = setjmp(env);` stores after the call, so the slot
+  is not reused by whatever ran in between.
+
+## Headers
+
+26 headers ship with the compiler, so a machine without GCC, Clang, Python or
+any other toolchain can still compile:
+
+`assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h
+math.h pthread.h setjmp.h stdalign.h stdarg.h stdatomic.h stdbit.h stdbool.h
+stdckdint.h stddef.h stdint.h stdio.h stdlib.h stdnoreturn.h string.h
+threads.h time.h uchar.h wchar.h`
+
+* `<float.h>` carries the IEEE binary32/binary64 constants, and the x87 80-bit
+  constants on x86; the ARM targets set `LDBL_*` to the 64-bit values.
+* `<inttypes.h>` gives `imaxdiv_t`, `imaxabs`, `strtoimax`, `strtoumax` and the
+  `PRI*`/`SCN*` formats, with the 64-bit length modifier following the model
+  (`l` on LP64, `ll` on LLP64 and ILP32).
+* `<stdint.h>` adds `intmax_t`/`uintmax_t`, the least/fast widths, `INT*_MIN`
+  and the `INT*_C` macros; `int64_t` is `long` only on LP64.
+* `<locale.h>` declares `struct lconv`, `setlocale` and `localeconv`; only the
+  `C` locale exists and `setlocale` returns `0` for any other name.
+* `<wchar.h>` and `<uchar.h>` are type-only: `wchar.h` defines `wint_t`,
+  `mbstate_t` and `WEOF` but no `wcs` functions, and `uchar.h` notes that
+  `char16_t`/`char32_t` are keywords here rather than typedefs.
+* `<complex.h>`, `<fenv.h>`, `<signal.h>`, `<tgmath.h>` and `<wctype.h>` are
+  not provided.
+
+Include lookup order: `-I` directories, then the compiler's own `include`
+directory, then `RCC_INCLUDE` when set, then `CPATH`, `C_INCLUDE_PATH`,
+`RCC_SYSTEM_INCLUDE` and `INCLUDE`. On Windows the `Microsoft Visual Studio`
+and `Windows Kits` include trees are probed as well; elsewhere
+`/usr/local/include`, `/usr/include` and the per-architecture
+`/usr/include/<triple>` directories are searched.
+
+These system directories are searched so that SDK headers can be found, not to
+replace them: a glibc header such as `pwd.h` or `sys/socket.h` is located but
+then refuses to compile, because glibc tests for `__GNUC__` and demands GCC's
+builtin macros. rcc reports that as an ordinary error from the header rather
+than pretending the include is missing.
 
 
 ## Diagnostics
@@ -584,6 +628,25 @@ CSV and a ZIP, validates each file structurally (zlib stream, RIFF header,
 zip CRCs), and fails if the total drops below 10 MiB. The corpus currently
 holds 15,343,902 bytes (five validated files), above the 10,485,760-byte floor. It is the check that
 catches "compiles fine, writes garbage" regressions.
+
+### Running with no other compiler installed
+
+To prove the compiler needs nothing else, a PATH was built that contains only
+`ls cat od stat wc head sed grep cut tr dd` as symlinks, with no `gcc`, `cc`,
+`clang`, `python3` or `sh` reachable (`command -v` finds zero compilers). From
+that PATH, `rcc` built and ran:
+
+| Program | Result |
+|---|---|
+| `printf` and string formatting | `plain 42` |
+| `malloc`/`strcpy`/`strlen`/`free` | `heap 4` |
+| `sqrt` and floating point | `9 7` |
+| `pthread` + `_Thread_local` + `atomic_fetch_add`, 4 threads x 1000 | `counter 4000 tl 5` |
+| `setjmp` in `main`, `longjmp` in another function | `jmp 7` |
+| the same program for i386, aarch64 and armv7, run under QEMU | `plain 42` |
+
+The compiler, its runtime, its headers and its linker are all that is needed;
+the only external program involved is the kernel.
 
 ## Layout
 

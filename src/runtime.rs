@@ -2330,6 +2330,19 @@ unsigned long long strtoull(char *s, char **end, int base) {
     return (unsigned long long)strtoul(s, end, base);
 }
 
+long long imaxabs(long long v) {
+    if (v < 0) return 0 - v;
+    return v;
+}
+
+long long strtoimax(char *s, char **end, int base) {
+    return strtoll(s, end, base);
+}
+
+unsigned long long strtoumax(char *s, char **end, int base) {
+    return strtoull(s, end, base);
+}
+
 double strtod(char *s, char **end) {
     int sign = 1;
     double v = 0.0;
@@ -3060,6 +3073,60 @@ void perror(char *s) {
     } else {
         __rcc_write_fd(2, "error\n", 6);
     }
+}
+
+struct lconv {
+    char *decimal_point;
+    char *thousands_sep;
+    char *grouping;
+    char *int_curr_symbol;
+    char *currency_symbol;
+    char *mon_decimal_point;
+    char *mon_thousands_sep;
+    char *mon_grouping;
+    char *positive_sign;
+    char *negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+    char int_p_cs_precedes;
+    char int_p_sep_by_space;
+    char int_n_cs_precedes;
+    char int_n_sep_by_space;
+    char int_p_sign_posn;
+    char int_n_sign_posn;
+};
+
+static char __rcc_loc_dot[2] = {'.', 0};
+static char __rcc_loc_empty[1] = {0};
+static char __rcc_loc_c[2] = {'C', 0};
+static struct lconv __rcc_lconv = {
+    __rcc_loc_dot, __rcc_loc_empty, __rcc_loc_empty,
+    __rcc_loc_empty, __rcc_loc_empty, __rcc_loc_dot,
+    __rcc_loc_empty, __rcc_loc_empty, __rcc_loc_empty,
+    __rcc_loc_empty,
+    127, 127, 127, 127, 127, 127, 127, 127,
+    127, 127, 127, 127, 127, 127
+};
+
+char *setlocale(int category, char *locale) {
+    if (locale == 0) return __rcc_loc_c;
+    if (locale[0] == 0) return __rcc_loc_c;
+    if (locale[0] == 'C' && locale[1] == 0) return __rcc_loc_c;
+    if (locale[0] == 'P' && locale[1] == 'O' && locale[2] == 'S'
+        && locale[3] == 'I' && locale[4] == 'X' && locale[5] == 0) {
+        return __rcc_loc_c;
+    }
+    return 0;
+}
+
+struct lconv *localeconv(void) {
+    return &__rcc_lconv;
 }
 "#;
 

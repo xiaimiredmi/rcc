@@ -106,7 +106,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - stdlib: `system` returns -1 because there is no fork/exec, stated explicitly (`aligned_alloc`/`free_sized`/`free_aligned_sized`/`strtoul`/`strtoll`/`strtoull`/`strtod`/`atof`/`qsort`/`bsearch`/`atexit`/`getenv` are in; `aligned_alloc` honours align <= 8 only and `getenv` works on x64 only)
 - time: `sleep`, `usleep` (`time`/`clock`/`timespec_get` exist, real syscalls on x64, error values elsewhere)
 - POSIX: `open`/`read`/`write`/`close`/`stat`/`mmap` and friends (internal `__sys_*` helpers exist but are not exported)
-- Networking, signals, locale and wide characters: entirely absent; threads are available through `<pthread.h>`/`<threads.h>` in the default dynamic build only
+- Networking, signals and wide characters: absent. `<locale.h>` now exists but only the `C` locale is implemented (`setlocale` returns `0` for anything else); `<wchar.h>`/`<uchar.h>` are type-only and no `wcs` function exists; `<complex.h>`/`<fenv.h>`/`<signal.h>`/`<wctype.h>`/`<tgmath.h>` are not shipped. Threads are available through `<pthread.h>`/`<threads.h>` in the default dynamic build only
+- `setjmp`/`longjmp` are implemented on all six targets as of this round; the value passed to `longjmp` arrives from `setjmp` and a jump out of a nested call is supported. `sigsetjmp`, `_setjmp` and the signal mask are not
 
 **Present**: printf/sprintf/snprintf/puts/putchar/getchar/scanf/sscanf/fscanf/fopen/fclose/fgetc/fputc/fgets/fputs/fread/fwrite/feof/fflush/remove/rename/perror, malloc/calloc/realloc/free/exit/abort/atoi/atol/strtol/abs/rand/srand, strlen/strcpy/strncpy/strcat/strcmp/strncmp/memcpy/memmove/memset/memcmp, assert/ctype/stdint/stddef/stdbool/stdbit/stdarg
 
