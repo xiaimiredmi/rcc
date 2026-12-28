@@ -598,22 +598,31 @@ impl Codegen {
         for (i, (off, ty)) in f.params.iter().enumerate() {
             if ty.is_byref() {
                 // Structures arrive as a pointer to a caller-owned copy; the
-                // callee keeps its own copy so that writes do not escape
+                // callee keeps its own copy so that writes do not escape.
+                // The copy uses %r10/%r11/%rax and the destination %rdi so that
+                // rsi/rdx/rcx/r8/r9 still hold the parameters that follow.
                 let size = size_of(ty);
                 match locs[li] {
                     ArgLoc::Gp(r) => {
                         let src = regs.get(r).copied().unwrap_or("%rdi");
-                        self.emit(format_args!("  mov {}, %rsi", src));
+                        self.emit(format_args!("  mov {}, %r10", src));
                     }
                     ArgLoc::Fp(_) => continue,
                     ArgLoc::Stack(k) => {
                         let src = self.abi.stack_arg_off_k(k);
-                        self.emit(format_args!("  mov {}(%rbp), %rsi", src));
+                        self.emit(format_args!("  mov {}(%rbp), %r10", src));
                     }
                 }
                 self.emit(format_args!("  lea {}(%rbp), %rdi", off));
-                self.emit(format_args!("  mov ${}, %rcx", size));
-                self.w("  rep movsb");
+                self.emit(format_args!("  mov ${}, %r11", size));
+                let cp = self.new_label();
+                self.emit(format_args!(".L{}:", cp));
+                self.w("  movzbl (%r10), %eax");
+                self.w("  mov %al, (%rdi)");
+                self.w("  inc %r10");
+                self.w("  inc %rdi");
+                self.w("  dec %r11");
+                self.emit(format_args!("  jnz .L{}", cp));
                 li += 1;
                 continue;
             }

@@ -42,7 +42,7 @@ win_pkg() {
     cp "$exe" "$dir/rcc.exe"
     [ -f "$stub" ] && cp "$stub" "$dir/bcryptprimitives.dll"
     cp -r "$ROOT/include" "$dir/include"
-    cp "$SRC/install.bat" "$SRC/HOWTO.txt" "$SRC/rcc-path.ps1" "$SRC/check.bat" "$dir/"
+    cp "$SRC/install.bat" "$SRC/HOWTO.txt" "$SRC/rcc-path.ps1" "$SRC/check.bat" "$SRC/rcc-unpath.ps1" "$dir/"
     cp "$SRC/hello.c" "$dir/"
     cp "$ROOT/README.md" "$dir/"
     cp -r "$ROOT/examples" "$dir/examples"

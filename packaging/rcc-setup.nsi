@@ -10,10 +10,19 @@ Unicode true
 !define APPVERSION "1.4.9"
 !define PUBLISHER "rcc"
 
+; Output name and the exe that goes in. build-setup.sh passes both so the same
+; script yields the x64 and the win32 installer.
+!ifndef OUTFILE
+!define OUTFILE "rcc-1.4.9-windows-x64-setup.exe"
+!endif
+!ifndef EXEFILE
+!define EXEFILE "rcc.exe"
+!endif
+
 ${StrStr}
 
 Name "rcc ${APPVERSION}"
-OutFile "rcc-1.4.9-windows-x64-setup.exe"
+OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\rcc\${APPVERSION}"
 InstallDirRegKey HKCU "Software\${APPNAME}" "InstallDir"
 RequestExecutionLevel user
@@ -44,20 +53,23 @@ Function AddToPath
   done:
 FunctionEnd
 
-; Remove every occurrence of "$INSTDIR" from the per-user PATH. This runs
-; through PowerShell so the splitting handles ';' separators correctly.
+; Remove every occurrence of "$INSTDIR" from the per-user PATH. The work is
+; done by the installed rcc-unpath.ps1: splitting the ';' separated value with
+; NSIS string commands is not possible, and an inline -Command one-liner has to
+; fight the installer compiler's own $ parsing.
 Function un.RemoveFromPath
-  nsExec::ExecToLog 'powershell -NoProfile -WindowStyle Hidden -Command "$d = [Environment]::GetEnvironmentVariable(''Path'',''User''); if ($d) { $parts = $d -split '';'' | Where-Object { $_ -and $_ -ne ''$INSTDIR'' }; [Environment]::SetEnvironmentVariable(''Path'', ($parts -join '';''), ''User'') }"'
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\rcc-unpath.ps1" -Dir "$INSTDIR"'
 FunctionEnd
 
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  File "rcc.exe"
+  File "${EXEFILE}"
   File "VERSION"
   File "README.md"
   File "HOWTO.txt"
   File "hello.c"
+  File "rcc-unpath.ps1"
 
   SetOutPath "$INSTDIR\include"
   File "include\*.h"
@@ -82,6 +94,7 @@ Section "Uninstall"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\HOWTO.txt"
   Delete "$INSTDIR\hello.c"
+  Delete "$INSTDIR\rcc-unpath.ps1"
   Delete "$INSTDIR\include\*.h"
   RMDir "$INSTDIR\include"
   Delete "$INSTDIR\examples\*.c"
