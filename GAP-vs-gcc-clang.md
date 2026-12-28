@@ -39,7 +39,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 **C11**
 - `_Generic`: implemented (type selection plus default; the controlling expression is not evaluated; arrays and functions decay) [measured]
 - `_Atomic`: swallowed as a qualifier with no atomic semantics; `<stdatomic.h>` now provides real operations (fetch_add/sub/or/and/xor, exchange, compare_exchange and flag are `lock cmpxchg` loops, fences are `mfence`), so int- and long-sized atomics are usable from several threads; `memory_order` is accepted and treated as sequentially consistent [measured]
-- `_Thread_local` / `__thread`: real ELF TLS on x86-64 System V (`.tdata`/`.tbss`, `@tpoff`, `PT_TLS`, `arch_prctl(ARCH_SET_FS)` in crt0), offsets equal to what `ld` derives; blocked with E0400 on the other backends and in `-c` objects [measured]
+- `_Thread_local` / `__thread`: real ELF TLS on x86-64 System V (`.tdata`/`.tbss`, `@tpoff`, `PT_TLS`, `arch_prctl(ARCH_SET_FS)` in crt0), offsets equal to what `ld` derives; `-c` objects carry `SHF_TLS` sections and `R_X86_64_TPOFF32`, so gcc can link them; blocked with E0400 on the other backends [measured]
 - `_Complex` / `<complex.h>`: absent [audit]
 - `_Static_assert`: supported
 - `_Alignof`: supported; `_Alignas`: unsupported (E0204) [measured]
@@ -82,7 +82,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - `long double` ABI incompatible: the value is correct inside rcc code, but it crosses a call boundary as a pointer rather than in the x87 MEMORY class gcc uses
 - x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly, and %Lf printed through glibc printf by that path matches gcc as well
 - Bit-field ABI details not fully aligned with GCC
-- No weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol); TLS relocations exist for the x86-64 ELF writer only, which is what `-c` objects and the other backends still lack
+- No weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol); TLS relocations exist for the x86-64 ELF writers only, so the other backends still lack them
 - Consequence of mixed linking: an rcc `.o` links fine under gcc (good), but not the other way round (see section 4)
 
 ## 4. Linking and object files

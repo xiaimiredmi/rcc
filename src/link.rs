@@ -1380,9 +1380,37 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
 
 /// Write a single Object as an ELF64 **relocatable object file** (ET_REL),
 /// for consumption by gcc/ld/our own linker. `rcc -c` goes through this path, no external assembler needed.
+/// Append another object's text to `dst`, shifting its labels, and keep its
+/// global names. Used to fold the runtime's self-contained helpers into a single
+/// `-c` object, where they stay local because their `.globl` lines are dropped.
+/// The source must be text-only, which is all the atomic helpers are.
+pub fn absorb_text(dst: &mut Object, src: Object) {
+    let base = dst.text.len() as u64;
+    dst.text.extend_from_slice(&src.text);
+    for (name, (sec, off)) in src.labels.iter() {
+        if *sec == SEC_TEXT {
+            dst.labels.insert(name.clone(), (SEC_TEXT, base + *off));
+            if src.globals.contains(name) {
+                dst.globals.insert(name.clone());
+            }
+        }
+    }
+    for f in src.fixups.iter() {
+        let mut f2 = f.clone();
+        f2.off += base;
+        dst.fixups.push(f2);
+    }
+}
+
 pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     // section indices: 0=NULL 1=.text 2=.rodata 3=.data 4=.bss 5=.symtab 6=.strtab
     //         7=.shstrtab 8=.rela.text 9=.rela.rodata 10=.rela.data 11=.note.GNU-stack
+    //         12=.tdata 13=.tbss 14=.rela.tdata (the last three only when the
+    // object holds thread-local objects)
+    let has_tls = !obj.tdata.is_empty() || !obj.tbss.is_empty();
+    let shn_tdata = 12u16;
+    let shn_tbss = 13u16;
+    let shn_rela_tdata = 14u16;
     let mut shstr: Vec<u8> = vec![0];
     let mut add_shname = |s: &mut Vec<u8>, n: &str| -> u32 {
         let off = s.len() as u32;
@@ -1401,6 +1429,24 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     let n_rela_rodata = add_shname(&mut shstr, ".rela.rodata");
     let n_rela_data = add_shname(&mut shstr, ".rela.data");
     let n_note = add_shname(&mut shstr, ".note.GNU-stack");
+    let n_tdata = add_shname(&mut shstr, ".tdata");
+    let n_tbss = add_shname(&mut shstr, ".tbss");
+    let n_rela_tdata = add_shname(&mut shstr, ".rela.tdata");
+
+    // A section index inside the object maps to a section header index in the
+    // file; the TLS fragments sit at the end so the existing indices stay put.
+    let shndx_of = |sec: u8| -> u16 {
+        match sec {
+            SEC_TEXT => 1,
+            SEC_RODATA => 2,
+            SEC_DATA => 3,
+            SEC_BSS => 4,
+            SEC_TDATA => shn_tdata,
+            SEC_TBSS => shn_tbss,
+            _ => 0,
+        }
+    };
+
 
     // symbol table: locals first, globals after (required by ELF), and undefined symbols last
     let mut strtab: Vec<u8> = vec![0];
@@ -1434,7 +1480,15 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     let mut next = 1u32;
     let mut emit_sym = |symtab: &mut Vec<u8>, strtab: &mut Vec<u8>, add_str: &mut dyn FnMut(&mut Vec<u8>, &str) -> u32, name: &str, bind: u8, sec: u8, off: u64, shndx: u16| {
         let no = add_str(strtab, name);
-        let ty = if sec == SEC_TEXT { 2u8 } else { 1u8 }; // FUNC / OBJECT
+        // FUNC / OBJECT, and TLS for a thread-local object (the symbol type is
+        // what tells the static linker to treat its value as a block offset).
+        let ty = if sec == SEC_TEXT {
+            2u8
+        } else if sec == SEC_TDATA || sec == SEC_TBSS {
+            6u8
+        } else {
+            1u8
+        };
         let mut e = Vec::with_capacity(24);
         e.extend_from_slice(&no.to_le_bytes());
         e.push((bind << 4) | ty);
@@ -1448,13 +1502,13 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     for (name, sec, off) in locals.iter() {
         idx.insert((*name).clone(), next);
         next += 1;
-        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 0, *sec, *off, *sec as u16 + 1);
+        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 0, *sec, *off, shndx_of(*sec));
     }
     let first_global = next;
     for (name, sec, off) in globals.iter() {
         idx.insert((*name).clone(), next);
         next += 1;
-        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, *sec, *off, *sec as u16 + 1);
+        emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, *sec, *off, shndx_of(*sec));
     }
     for name in undef.iter() {
         idx.insert((*name).clone(), next);
@@ -1462,8 +1516,10 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
         emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, 255, 0, 0);
     }
 
-    // relocations: PC32 → R_X86_64_PC32(2), Abs64 → R_X86_64_64(1)
-    let mut rela: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // relocations: PC32 → R_X86_64_PC32(2), Abs64 → R_X86_64_64(1),
+    // TPOFF32 → R_X86_64_TPOFF32(23), which the static linker resolves against
+    // the TLS block it lays out for the whole program.
+    let mut rela: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for f in obj.fixups.iter() {
         let si = match idx.get(&f.sym) {
             Some(v) => *v as u64,
@@ -1480,18 +1536,14 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
             FixKind::ArmCall24 | FixKind::ArmAddr16 => {
                 return Err("ARM relocation used in an x86-64 object".to_string())
             }
-            FixKind::TpOff32 => {
-                return Err(
-                    "thread-local storage is not supported in -c objects; link with rcc directly"
-                        .to_string(),
-                )
-            }
+            FixKind::TpOff32 => (23u64, f.addend), // R_X86_64_TPOFF32
         };
         let slot = match f.sec {
             SEC_TEXT => 0,
             SEC_RODATA => 1,
             SEC_DATA => 2,
-            _ => return Err("relocation in .bss".to_string()),
+            SEC_TDATA => 3,
+            _ => return Err("relocation in a section that cannot hold one".to_string()),
         };
         rela[slot].extend_from_slice(&f.off.to_le_bytes());
         rela[slot].extend_from_slice(&((si << 32) | ty).to_le_bytes());
@@ -1559,6 +1611,60 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
 
     let off_note = f.len() as u64;
     push_sec(&mut sh, n_note, 1, 0, off_note, 0, 0, 0, 1, 0);
+
+    // Thread-local fragments come last so the indices above stay stable: the
+    // initialised part carries data, the zero part is NOBITS, and both are
+    // marked SHF_ALLOC|SHF_WRITE|SHF_TLS so the static linker collects them into
+    // the TLS block it lays out for the program.
+    if has_tls {
+        align_to(&mut f, obj.tdata_align.max(1));
+        let off_tdata = f.len() as u64;
+        f.extend_from_slice(&obj.tdata);
+        push_sec(
+            &mut sh,
+            n_tdata,
+            1,
+            0x403,
+            off_tdata,
+            obj.tdata.len() as u64,
+            0,
+            0,
+            obj.tdata_align.max(1),
+            0,
+        );
+
+        let off_tbss = f.len() as u64;
+        push_sec(
+            &mut sh,
+            n_tbss,
+            8,
+            0x403,
+            off_tbss,
+            obj.tbss.len() as u64,
+            0,
+            0,
+            obj.tbss_align.max(1),
+            0,
+        );
+
+        if !rela[3].is_empty() {
+            align_to(&mut f, 8);
+            let off_rt = f.len() as u64;
+            f.extend_from_slice(&rela[3]);
+            push_sec(
+                &mut sh,
+                n_rela_tdata,
+                4,
+                0,
+                off_rt,
+                rela[3].len() as u64,
+                5,
+                shn_tdata as u32,
+                8,
+                24,
+            );
+        }
+    }
 
     align_to(&mut f, 8);
     let sh_off = f.len() as u64;

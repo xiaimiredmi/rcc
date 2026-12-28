@@ -1013,8 +1013,20 @@ fn run(args: &[String]) -> Result<(), String> {
 
             // Built-in assembler + built-in ELF object writer: -c also needs no external as
             if o.internal && o.emit == Emit::Object && o.abi == Abi::SysV {
-                let obj =
+                let mut obj =
                     assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
+                // <stdatomic.h> operations are calls into the runtime, so when an
+                // object uses them it carries a local copy of the helpers: an
+                // outside linker then has everything it needs.
+                if obj
+                    .fixups
+                    .iter()
+                    .any(|f| f.sym.starts_with("__rcc_atomic_"))
+                {
+                    let extra = assembler::assemble(&runtime::atomic_asm_local())
+                        .map_err(|e| format!("atomics: {}", e))?;
+                    link::absorb_text(&mut obj, extra);
+                }
                 let dest = o
                     .output
                     .clone()

@@ -3366,8 +3366,7 @@ __rcc_atomic_fence:
 
 /// Object fragments for a dynamically linked SysV program: the codegen helper
 /// routines only, no C library.
-pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {
-    if abi != Abi::SysV {
+pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {    if abi != Abi::SysV {
         return Ok(Vec::new());
     }
     let toks = Preprocessor::new(Vec::new())
@@ -3386,4 +3385,15 @@ pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {
     let a = assembler::assemble(ATOMIC_SYSV_ASM)
         .map_err(|e| format!("runtime helpers (assemble atomics): {}", e))?;
     Ok(vec![c, v, a])
+}
+
+/// The atomic helpers without their `.globl` lines: a `-c` object that uses
+/// <stdatomic.h> carries its own local copy, so an outside linker can resolve
+/// the calls and two such objects never clash.
+pub fn atomic_asm_local() -> String {
+    ATOMIC_SYSV_ASM
+        .lines()
+        .filter(|l| !l.starts_with(".globl __rcc_atomic_"))
+        .collect::<Vec<&str>>()
+        .join("\n")
 }

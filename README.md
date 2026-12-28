@@ -198,7 +198,10 @@ rwlock, attr, barrier), `<errno.h>` routes `errno` through
 `lock cmpxchg` loops in the runtime, so four threads can share a counter
 without a mutex and each thread keeps its own TLS block. `-static` still has
 no threads and says so; the regression suite is 111 cases (t104 tiles TLS,
-t105 pthreads, t106 atomics). The same release makes the `.c` suffix optional
+t105 pthreads, t106 atomics). A `-c` object keeps thread-local objects as `.tdata`/`.tbss` plus
+`R_X86_64_TPOFF32` relocations, so an outside linker such as gcc links it, and
+an object that uses `<stdatomic.h>` carries its own local copy of the locked
+helpers. The same release makes the `.c` suffix optional
 (any input that is not `.o`, `.a` or `.s` is compiled as C) and prints
 file-system errors in English regardless of the console language.
 
@@ -508,8 +511,10 @@ These are known and tracked:
 * Threads need the dynamic link: `pthread_*`, `thrd_*` and `mtx_*` live in the
   shared C library, so `-static` reports `E0102` with that hint instead of
   linking a broken binary. Thread-local storage itself works in both link
-  modes. `-c` objects still reject thread-local objects (E0400); link the
-  object with rcc instead of gcc.
+  modes, and a `-c` object carries `.tdata`/`.tbss` plus `R_X86_64_TPOFF32`
+  relocations, so gcc can link it; when such an object uses
+  `<stdatomic.h>` it also carries a local copy of the locked helpers, which
+  is why it is about 1.4 KB larger than a plain object.
 * Atomics are lock-free for int- and long-sized objects; `atomic_fetch_*` and
   `atomic_compare_exchange_*` are `lock cmpxchg` loops, so a plain `++` on a
   shared counter is still a race — use the atomic types.
