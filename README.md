@@ -509,7 +509,7 @@ stays freestanding.
 
 ## Headers
 
-26 headers ship with the compiler, so a machine without GCC, Clang, Python or
+27 headers ship with the compiler, so a machine without GCC, Clang, Python or
 any other toolchain can still compile:
 
 `assert.h ctype.h errno.h float.h inttypes.h iso646.h limits.h locale.h
