@@ -174,7 +174,21 @@ impl Codegen386 {
             self.gen_global(g)?;
         }
 
-        self.e.finish()
+        let obj = self.e.finish()?;
+        // <stdatomic.h> read-modify-write operations call runtime helpers that
+        // only the x86-64 targets ship; naming the symbol is clearer than a
+        // link error about a missing name.
+        if let Some(f) = obj
+            .fixups
+            .iter()
+            .find(|f| f.sym.starts_with("__rcc_atomic_"))
+        {
+            return Err(format!(
+                "atomic operations are not implemented for this target ('{}')",
+                f.sym
+            ));
+        }
+        Ok(obj)
     }
 
     fn gen_global(&mut self, g: &GlobalVar) -> Result<(), String> {

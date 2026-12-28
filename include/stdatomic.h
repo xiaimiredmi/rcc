@@ -12,8 +12,9 @@
  *
  * The 32-bit helpers work on int-sized objects and the 64-bit ones on
  * long-sized objects; the size of the object decides which one a macro calls.
- * Other targets have no helpers, so using any of these operations there fails
- * to link with an undefined symbol instead of silently producing a race.
+ * Other targets have no helpers, so using any of these operations there is
+ * rejected with an explicit diagnostic naming the missing helper instead of
+ * silently producing a race.
  *
  * When another compiler consumes this header (gcc is used to build reference
  * binaries from the same include directory) the operations map to that

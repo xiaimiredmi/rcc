@@ -183,7 +183,18 @@ impl CodegenA64 {
             self.gen_global(g)?;
         }
 
-        self.e.finish()
+        let obj = self.e.finish()?;
+        if let Some(f) = obj
+            .fixups
+            .iter()
+            .find(|f| f.sym.starts_with("__rcc_atomic_"))
+        {
+            return Err(format!(
+                "atomic operations are not implemented for this target ('{}')",
+                f.sym
+            ));
+        }
+        Ok(obj)
     }
 
     fn gen_global(&mut self, g: &GlobalVar) -> Result<(), String> {
