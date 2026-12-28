@@ -1,6 +1,8 @@
 // Linker: merge several Objects and write an ELF64 executable directly (without invoking ld).
 
-use crate::assembler::{FixKind, Object, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT};
+use crate::assembler::{
+    FixKind, Object, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TBSS, SEC_TDATA, SEC_TEXT,
+};
 use std::collections::BTreeMap;
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -15,6 +17,12 @@ pub struct Merged {
     pub rodata: Vec<u8>,
     pub data: Vec<u8>,
     pub bss_len: u64,
+    /// Thread-local initialisation image (.tdata), laid out in declaration order.
+    pub tdata: Vec<u8>,
+    /// Thread-local zero region (.tbss) length; it has no file image.
+    pub tbss_len: u64,
+    /// Alignment of the whole TLS block: the largest TLS object alignment.
+    pub tls_align: u64,
     pub syms: BTreeMap<String, (u8, u64)>,
     pub fixups: Vec<(u8, u64, String, FixKind, i64)>,
     /// Source files referenced by `.file` directives; dbg_lines indexes into this.
@@ -26,6 +34,33 @@ pub struct Merged {
 impl Merged {
     pub fn sym(&self, name: &str) -> Option<(u8, u64)> {
         self.syms.get(name).copied()
+    }
+
+    pub fn has_tls(&self) -> bool {
+        !self.tdata.is_empty() || self.tbss_len != 0
+    }
+
+    /// Unpadded length of the TLS block: the initialisation image plus the
+    /// zero region. Objects are placed at `syms[name].1` inside this block.
+    pub fn tls_memsz(&self) -> u64 {
+        self.tdata.len() as u64 + self.tbss_len
+    }
+
+    /// Size the run-time TLS block actually occupies, which is what the thread
+    /// pointer is displaced by. The System V variant II layout puts the thread
+    /// pointer at the end of the block, so a symbol at block offset `off` is
+    /// reached at `%fs:(off - tls_block_size)`.
+    pub fn tls_block_size(&self) -> u64 {
+        align_up(self.tls_memsz(), self.tls_align.max(1))
+    }
+
+    /// The link-time displacement of a TLS symbol (`R_X86_64_TPOFF32`).
+    pub fn tpoff(&self, name: &str) -> Option<i64> {
+        let (sec, off) = self.sym(name)?;
+        if sec != SEC_TDATA && sec != SEC_TBSS {
+            return None;
+        }
+        Some(off as i64 - self.tls_block_size() as i64)
     }
 }
 
@@ -43,12 +78,16 @@ pub fn merge(objs: &[Object]) -> Result<Merged, String> {
         rodata: Vec::new(),
         data: Vec::new(),
         bss_len: 0,
+        tdata: Vec::new(),
+        tbss_len: 0,
+        tls_align: 1,
         syms: BTreeMap::new(),
         fixups: Vec::new(),
         dbg_files: Vec::new(),
         dbg_lines: Vec::new(),
     };
-    let mut bases: Vec<[u64; 4]> = Vec::new();
+    // Per-object bases: [text, rodata, data, bss, tdata, tbss]
+    let mut bases: Vec<[u64; 6]> = Vec::new();
 
     for o in objs {
         let t = m.text.len() as u64;
@@ -59,7 +98,17 @@ pub fn merge(objs: &[Object]) -> Result<Merged, String> {
         m.data.extend_from_slice(&o.data);
         let b = m.bss_len;
         m.bss_len += o.bss.len() as u64;
-        bases.push([t, r, d, b]);
+        // TLS objects keep their own alignment inside the block
+        let ta = align_up(m.tdata.len() as u64, o.tdata_align.max(1));
+        while (m.tdata.len() as u64) < ta {
+            m.tdata.push(0);
+        }
+        let tda = m.tdata.len() as u64;
+        m.tdata.extend_from_slice(&o.tdata);
+        let tba = align_up(m.tbss_len, o.tbss_align.max(1));
+        m.tbss_len = tba + o.tbss.len() as u64;
+        m.tls_align = m.tls_align.max(o.tdata_align).max(o.tbss_align);
+        bases.push([t, r, d, b, tda, tba]);
         // ensure the start of the next object is aligned
         while m.text.len() % 16 != 0 {
             m.text.push(0);
@@ -75,11 +124,14 @@ pub fn merge(objs: &[Object]) -> Result<Merged, String> {
 
     for (i, o) in objs.iter().enumerate() {
         let base = bases[i];
+        let tdata_len = m.tdata.len() as u64;
         for (name, (sec, off)) in o.labels.iter() {
             let g = match *sec {
                 SEC_TEXT => base[0] + *off,
                 SEC_RODATA => base[1] + *off,
                 SEC_DATA => base[2] + *off,
+                SEC_TDATA => base[4] + *off,
+                SEC_TBSS => tdata_len + base[5] + *off,
                 _ => base[3] + *off,
             };
             // .L.* are object-private labels (string constants, return stubs); different objects may reuse
@@ -99,6 +151,8 @@ pub fn merge(objs: &[Object]) -> Result<Merged, String> {
                 SEC_TEXT => base[0],
                 SEC_RODATA => base[1],
                 SEC_DATA => base[2],
+                SEC_TDATA => base[4],
+                SEC_TBSS => base[5],
                 _ => base[3],
             };
             m.fixups
@@ -232,14 +286,24 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
     let base: u64 = 0x400000;
     let ehsize: u64 = 64;
     let phentsize: u64 = 56;
-    let phnum: u64 = 2;
+    let phnum: u64 = if m.has_tls() { 3 } else { 2 };
     let hdr_size = ehsize + phentsize * phnum;
 
     let text_va = base + align_up(hdr_size, 0x1000);
     let rodata_va = text_va + m.text.len() as u64;
     let seg1_end = align_up(rodata_va + m.rodata.len() as u64, 0x1000);
     let data_va = seg1_end;
-    let bss_va = data_va + m.data.len() as u64;
+    // Memory order in the writable segment: data, tdata, tbss, bss. The TLS
+    // block is live memory here, because a static executable has exactly one
+    // thread and no loader to build a block for it.
+    let tls_va = align_up(data_va + m.data.len() as u64, m.tls_align.max(1));
+    let tbss_va = tls_va + m.tdata.len() as u64;
+    // The block is padded up to its alignment, and the two words right after it
+    // form the thread control block: crt0 stores a self pointer there, which is
+    // what %fs:0 reads. The thread pointer sits at the end of the padded block,
+    // which is exactly what Merged::tpoff assumes.
+    let block_end_va = tls_va + m.tls_block_size();
+    let bss_va = align_up(block_end_va + 16, 16);
     let seg2_end = align_up(bss_va + m.bss_len, 0x1000);
 
     let vaddr = |sec: u8, off: u64| -> u64 {
@@ -247,8 +311,20 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
             SEC_TEXT => text_va + off,
             SEC_RODATA => rodata_va + off,
             SEC_DATA => data_va + off,
+            SEC_TDATA => tls_va + off,
+            SEC_TBSS => tbss_va + off,
             _ => bss_va + off,
         }
+    };
+
+    // `_start` asks the kernel to point %fs at the TLS block, which needs the
+    // block's end address: synthesise the symbol the crt0 refers to.
+    let tls_end_va = block_end_va;
+    let lookup = |name: &str| -> Option<(u8, u64)> {
+        if name == "__rcc_tls_block_end" {
+            return Some((SEC_DATA, tls_end_va - data_va));
+        }
+        m.sym(name)
     };
 
     let (esec, eoff) = m
@@ -260,26 +336,50 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
     let mut text = m.text.clone();
     let mut rodata = m.rodata.clone();
     let mut data = m.data.clone();
+    let mut tdata = m.tdata.clone();
 
     for (sec, off, sym, kind, addend) in m.fixups.iter() {
-        let (ssec, soff) = m
-            .sym(sym)
-            .ok_or_else(|| format!("undefined symbol '{}'", sym))?;
+        let (ssec, soff) = lookup(sym).ok_or_else(|| format!("undefined symbol '{}'", sym))?;
         let s_addr = vaddr(ssec, soff) as i64;
         let p_addr = vaddr(*sec, *off) as i64;
         let value = match kind {
-            FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
-            FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+            FixKind::TpOff32 => {
+                m.tpoff(sym)
+                    .ok_or_else(|| format!("'{}' is not a thread-local symbol", sym))?
+                    + addend
+            }
+            FixKind::Abs64 | FixKind::Abs32 | FixKind::Pc32 | FixKind::Plt32 => {
+                if ssec == SEC_TDATA || ssec == SEC_TBSS {
+                    return Err(format!(
+                        "the address of the thread-local object '{}' is not a link-time constant",
+                        sym
+                    ));
+                }
+                match kind {
+                    FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
+                    _ => s_addr + addend,
+                }
+            }
             FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => s_addr + addend,
         };
         let buf: &mut Vec<u8> = match *sec {
             SEC_TEXT => &mut text,
             SEC_RODATA => &mut rodata,
             SEC_DATA => &mut data,
+            SEC_TDATA => &mut tdata,
             _ => return Err("relocation in bss".to_string()),
         };
         let o = *off as usize;
         match kind {
+            FixKind::TpOff32 => {
+                if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                    return Err(format!("thread-local offset out of range for '{}'", sym));
+                }
+                if o + 4 > buf.len() {
+                    return Err("relocation out of range".to_string());
+                }
+                buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            }
             FixKind::Abs64 => {
                 if o + 8 > buf.len() {
                     return Err("relocation out of range".to_string());
@@ -367,7 +467,7 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
     file.extend_from_slice(&eh);
 
     let seg1_filesz = rodata_va + rodata.len() as u64 - base;
-    let seg2_filesz = data.len() as u64;
+    let seg2_filesz = tls_va + tdata.len() as u64 - data_va;
     // AArch64: the kernel/qemu places the initial SP at the end of the image; without a reserved stack region,
     // main's stack frame would overwrite the tail of the last global array in bss. Reserve a 1 MiB stack region here.
     let stack_reserve: u64 = if machine == 0xB7 { 1 << 20 } else { 0 };
@@ -388,6 +488,18 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
 
     file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz)); // R+X
     file.extend_from_slice(&ph(1, 6, data_va - base, data_va, seg2_filesz, seg2_memsz)); // RW
+    if m.has_tls() {
+        let mut tls = ph(
+            7,
+            4,
+            tls_va - base,
+            tls_va,
+            m.tdata.len() as u64,
+            m.tls_memsz(),
+        );
+        tls[48..56].copy_from_slice(&m.tls_align.max(1).to_le_bytes());
+        file.extend_from_slice(&tls); // PT_TLS
+    }
 
     while file.len() as u64 % 0x1000 != 0 {
         file.push(0);
@@ -398,6 +510,10 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
         file.push(0);
     }
     file.extend_from_slice(&data);
+    while (file.len() as u64) < tls_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&tdata);
     let _ = seg2_end;
 
     // -g: append a DWARF .debug_line section plus a minimal section-header
@@ -490,6 +606,7 @@ pub fn write_elf32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         let s_addr = vaddr(ssec, soff) as i64;
         let p_addr = vaddr(*sec, *off) as i64;
         let value = match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
             FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
             FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => {
@@ -504,6 +621,7 @@ pub fn write_elf32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         };
         let o = *off as usize;
         match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 => {
                 if o + 8 > buf.len() {
                     return Err("relocation out of range".to_string());
@@ -878,6 +996,7 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         let s_addr = vaddr(ssec, soff) as i64;
         let p_addr = vaddr(*sec, *off) as i64;
         let value = match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
             FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
             FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => s_addr + addend,
@@ -889,6 +1008,7 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         };
         let o = *off as usize;
         match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 => {
                 if o + 8 > buf.len() {
                     return Err("reloc out of range".to_string());
@@ -1111,6 +1231,7 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         let s_addr = vaddr(ssec, soff) as i64;
         let p_addr = vaddr(*sec, *off) as i64;
         let value = match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 | FixKind::Abs32 => s_addr + addend,
             FixKind::Pc32 | FixKind::Plt32 => s_addr + addend - (p_addr + 4),
             FixKind::A64Call26 | FixKind::A64AdrpHi21 | FixKind::A64AddLo12 | FixKind::ArmCall24 | FixKind::ArmAddr16 => {
@@ -1124,6 +1245,7 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
         };
         let o = *off as usize;
         match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs64 => {
                 return Err("64-bit relocation used in a PE32 target".to_string());
             }
@@ -1358,6 +1480,12 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
             FixKind::ArmCall24 | FixKind::ArmAddr16 => {
                 return Err("ARM relocation used in an x86-64 object".to_string())
             }
+            FixKind::TpOff32 => {
+                return Err(
+                    "thread-local storage is not supported in -c objects; link with rcc directly"
+                        .to_string(),
+                )
+            }
         };
         let slot = match f.sec {
             SEC_TEXT => 0,
@@ -1487,7 +1615,7 @@ fn dyn_gnu_hash(name: &str) -> u32 {
 
 pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let base: u64 = 0x400000;
-    let phnum: u64 = 5;
+    let phnum: u64 = if m.has_tls() { 6 } else { 5 };
     let hdr_size: u64 = 64 + 56 * phnum;
     let interp: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
 
@@ -1578,7 +1706,14 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     let dyn_off = align_up(m.data.len() as u64, 8);
     let got_off = dyn_off + dyn_bytes;
     let data_len = got_off + 8 * (3 + nn);
-    let bss_va = data_va + data_len;
+    // The TLS initialisation image follows the writable data; the loader copies
+    // it into each thread's block from PT_TLS.
+    let tls_va = align_up(data_va + data_len, m.tls_align.max(1));
+    let tls_mem = tls_va + m.tdata.len() as u64;
+    let tls_end_va = tls_mem + m.tbss_len;
+    let bss_va = align_up(tls_end_va, 16);
+    let data_files = tls_va + m.tdata.len() as u64 - data_va;
+    let data_mems = bss_va + m.bss_len - data_va;
     let got_va = data_va + got_off;
     let dynamic_va = data_va + dyn_off;
     let plt_va = text_va + plt_off;
@@ -1595,6 +1730,8 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
             SEC_TEXT => text_va + off,
             SEC_RODATA => rodata_va + off,
             SEC_DATA => data_va + off,
+            SEC_TDATA => tls_va + off,
+            SEC_TBSS => tls_mem + off,
             _ => bss_va + off,
         }
     };
@@ -1602,10 +1739,42 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     let mut text = m.text.clone();
     let mut rodata = m.rodata.clone();
     let mut data = m.data.clone();
+    let mut tdata = m.tdata.clone();
 
     for (sec, off, sym, kind, addend) in m.fixups.iter() {
+        if *kind == FixKind::TpOff32 {
+            let value = m
+                .tpoff(sym)
+                .ok_or_else(|| format!("'{}' is not a thread-local symbol", sym))?
+                + addend;
+            if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                return Err(format!("thread-local offset out of range for '{}'", sym));
+            }
+            let o = *off as usize;
+            let buf: &mut Vec<u8> = match *sec {
+                SEC_TEXT => &mut text,
+                SEC_RODATA => &mut rodata,
+                SEC_DATA => &mut data,
+                SEC_TDATA => &mut tdata,
+                _ => return Err("relocation in a zero-filled section".to_string()),
+            };
+            if o + 4 > buf.len() {
+                return Err("relocation out of range".to_string());
+            }
+            buf[o..o + 4].copy_from_slice(&(value as i32).to_le_bytes());
+            continue;
+        }
         let s_addr = match m.sym(sym) {
-            Some((ssec, soff)) => vaddr(ssec, soff),
+            Some((ssec, soff)) => {
+                if ssec == SEC_TDATA || ssec == SEC_TBSS {
+                    return Err(format!(
+                        "the address of the thread-local object '{}' is not a link-time constant",
+                        sym
+                    ));
+                }
+                vaddr(ssec, soff)
+            }
+            None if sym == "__rcc_tls_block_end" => tls_end_va,
             None => stub_va(sym).ok_or_else(|| format!("undefined symbol '{}'", sym))?,
         } as i64;
         let p_addr = vaddr(*sec, *off) as i64;
@@ -1614,6 +1783,7 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
             SEC_TEXT => &mut text,
             SEC_RODATA => &mut rodata,
             SEC_DATA => &mut data,
+            SEC_TDATA => &mut tdata,
             _ => return Err("relocation in bss".to_string()),
         };
         let room = |b: &Vec<u8>, need: usize| -> bool { o + need <= b.len() };
@@ -1819,9 +1989,20 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     let seg1_filesz = (text_va - base) + text_len + rodata_len;
     file.extend_from_slice(&ph(6, 4, 64, base + 64, 56 * phnum, 56 * phnum, 8));
     file.extend_from_slice(&ph(1, 5, 0, base, seg1_filesz, seg1_filesz, 0x1000));
-    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, data_len, data_len + m.bss_len, 0x1000));
+    file.extend_from_slice(&ph(1, 6, data_va - base, data_va, data_files, data_mems, 0x1000));
     file.extend_from_slice(&ph(3, 4, hdr_size, base + hdr_size, interp.len() as u64, interp.len() as u64, 1));
     file.extend_from_slice(&ph(2, 6, data_va - base + dyn_off, dynamic_va, dyn_bytes, dyn_bytes, 8));
+    if m.has_tls() {
+        file.extend_from_slice(&ph(
+            7,
+            4,
+            tls_va - base,
+            tls_va,
+            m.tdata.len() as u64,
+            m.tls_memsz(),
+            m.tls_align.max(1),
+        ));
+    }
     file.extend_from_slice(interp);
 
     while (file.len() as u64) < text_va - base {
@@ -1833,6 +2014,10 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
         file.push(0);
     }
     file.extend_from_slice(&data);
+    while (file.len() as u64) < tls_va - base {
+        file.push(0);
+    }
+    file.extend_from_slice(&tdata);
 
     // -g: same minimal line table and section header table as the static writer.
     if !m.dbg_lines.is_empty() {

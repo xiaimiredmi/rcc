@@ -156,6 +156,7 @@ pub fn write_macho(m: &Merged, entry: &str, out: &str, aarch64: bool) -> Result<
         };
         let o = *off as usize;
         match kind {
+            FixKind::TpOff32 => return Err("thread-local storage is not supported for this output format".to_string()),
             FixKind::Abs32 => return Err("32-bit absolute relocation used in a 64-bit Mach-O target".into()),
             FixKind::Abs64 => {
                 if o + 8 > buf.len() {

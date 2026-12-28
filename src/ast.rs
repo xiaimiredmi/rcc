@@ -182,6 +182,8 @@ pub struct GlobalVar {
     pub ty: Ty,
     pub is_static: bool,
     pub is_extern: bool,
+    /// `_Thread_local`: one copy per thread instead of one global copy.
+    pub is_tls: bool,
     pub init: Option<GlobalInit>,
 }
 

@@ -766,9 +766,8 @@ impl Parser {
                     base = Some(Ty::BitInt(n as u32));
                 }
                 "_Thread_local" | "__thread" => {
-                    // Single-threaded TLS: rcc has no pthreads, so a TLS object
-                    // has exactly one copy and behaves identically to a static
-                    // global/local. Emitted as an ordinary variable; documented.
+                    // Real thread-local storage: the object lives in its own
+                    // TLS block, one copy per thread, reached through %fs.
                     attr.is_tls = true;
                     self.next();
                 }
@@ -1320,6 +1319,7 @@ impl Parser {
                     ty,
                     is_static: false,
                     is_extern: false,
+                    is_tls: false,
                     init: Some(GlobalInit {
                         size: sz,
                         items: vec![(0, InitItem::Bytes(data))],
@@ -1371,6 +1371,7 @@ impl Parser {
                         let mut a2 = DeclAttr::default();
                         a2.is_static = attr.is_static;
                         a2.is_extern = attr.is_extern;
+                        a2.is_tls = attr.is_tls;
                         attr = a2;
                         continue;
                     }
@@ -1403,6 +1404,7 @@ impl Parser {
             ty,
             is_static: attr.is_static,
             is_extern: attr.is_extern && init.is_none(),
+            is_tls: attr.is_tls,
             init,
         });
         Ok(())
@@ -2355,6 +2357,7 @@ impl Parser {
                     ty: sty.clone(),
                     is_static: true,
                     is_extern: false,
+                    is_tls: attr.is_tls,
                     init: ginit,
                 });
                 self.declare_static(&name, sym, sty);

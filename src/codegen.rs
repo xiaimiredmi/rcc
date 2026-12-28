@@ -4,7 +4,7 @@
 use crate::ast::*;
 use crate::types::*;
 pub use crate::types::Abi;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
 const SYSV_ARGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
@@ -132,6 +132,10 @@ pub struct Codegen {
     ld_base: i64,
     ld_next: i64,
     ld_max: i64,
+    /// Names of the thread-local objects in this translation unit. Their
+    /// addresses are not link-time constants, so every reference goes through
+    /// the %fs segment instead of a %rip-relative address.
+    tls: BTreeSet<String>,
 }
 
 impl Codegen {
@@ -154,6 +158,7 @@ impl Codegen {
             ld_base: 0,
             ld_next: 0,
             ld_max: 0,
+            tls: BTreeSet::new(),
         }
     }
 
@@ -358,6 +363,17 @@ impl Codegen {
     }
 
     pub fn gen_program(mut self, prog: &Program) -> Result<String, String> {
+        for g in &prog.globals {
+            if g.is_tls {
+                if self.abi != Abi::SysV {
+                    return Err(format!(
+                        "thread-local storage is not implemented for this target ('{}')",
+                        g.name
+                    ));
+                }
+                self.tls.insert(g.name.clone());
+            }
+        }
         if self.debug && !self.src_file.is_empty() {
             let f = self.src_file.clone();
             self.emit(format_args!(".file \"{}\"", f));
@@ -431,7 +447,12 @@ impl Codegen {
                 if g.is_extern {
                     return Ok(());
                 }
-                self.w(".bss");
+                if g.is_tls {
+                    self.w(".section .tbss,\"awT\",@nobits");
+                    self.emit(format_args!(".type {}, @tls_object", g.name));
+                } else {
+                    self.w(".bss");
+                }
                 if !g.is_static {
                     self.emit(format_args!(".globl {}", g.name));
                 }
@@ -440,7 +461,12 @@ impl Codegen {
                 self.emit(format_args!("  .zero {}", size));
             }
             Some(init) => {
-                self.w(".data");
+                if g.is_tls {
+                    self.w(".section .tdata,\"awT\",@progbits");
+                    self.emit(format_args!(".type {}, @tls_object", g.name));
+                } else {
+                    self.w(".data");
+                }
                 if !g.is_static {
                     self.emit(format_args!(".globl {}", g.name));
                 }
@@ -471,6 +497,12 @@ impl Codegen {
                             cursor = off + b.len();
                         }
                         InitItem::Sym(s) => {
+                            if self.tls.contains(&s) {
+                                return Err(format!(
+                                    "cannot take the address of the thread-local object '{}' in a static initializer",
+                                    s
+                                ));
+                            }
                             self.emit(format_args!("  .quad {}", s));
                             cursor = off + 8;
                         }
@@ -693,6 +725,18 @@ impl Codegen {
 
     // ---------- Addresses & loads/stores ----------
 
+    /// Load the address of a named object into %rax. A thread-local object has
+    /// no fixed address: the offset from the thread pointer is a link-time
+    /// constant, so the pointer is built at run time from %fs:0.
+    fn global_addr(&mut self, name: &str) {
+        if self.tls.contains(name) {
+            self.w("  mov %fs:0, %rax");
+            self.emit(format_args!("  lea {}@tpoff(%rax), %rax", name));
+        } else {
+            self.emit(format_args!("  lea {}(%rip), %rax", name));
+        }
+    }
+
     fn gen_addr(&mut self, n: &Node) -> Result<(), String> {
         match &n.kind {
             NodeKind::Local(off) => {
@@ -700,7 +744,7 @@ impl Codegen {
                 Ok(())
             }
             NodeKind::Global(name) => {
-                self.emit(format_args!("  lea {}(%rip), %rax", name));
+                self.global_addr(name);
                 Ok(())
             }
             NodeKind::Str(label) => {
@@ -1399,7 +1443,7 @@ impl Codegen {
                 self.load(&n.ty)?;
             }
             NodeKind::Global(name) => {
-                self.emit(format_args!("  lea {}(%rip), %rax", name));
+                self.global_addr(name);
                 self.load(&n.ty)?;
             }
             NodeKind::Addr(e) => {
@@ -2044,6 +2088,9 @@ impl Codegen {
     fn mem_text(&mut self, n: &Node) -> Result<String, String> {
         match &n.kind {
             NodeKind::Local(off) => Ok(format!("{}(%rbp)", off)),
+            NodeKind::Global(name) if self.tls.contains(name) => {
+                Ok(format!("%fs:{}@tpoff", name))
+            }
             NodeKind::Global(name) | NodeKind::Str(name) | NodeKind::FuncAddr(name) => {
                 Ok(format!("{}(%rip)", name))
             }

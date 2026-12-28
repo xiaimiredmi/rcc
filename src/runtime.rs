@@ -17,6 +17,12 @@ const CRT_SYSV: &str = r#"
 .globl _start
 _start:
   xor %rbp, %rbp
+  lea __rcc_tls_block_end(%rip), %rsi
+  mov %rsi, (%rsi)
+  movq $0, 8(%rsi)
+  mov $0x1002, %edi
+  mov $158, %eax
+  syscall
   mov (%rsp), %rdi
   lea 8(%rsp), %rsi
   mov %rdi, %rax
@@ -35,6 +41,18 @@ _exit:
   mov $60, %eax
   syscall
   hlt
+
+.section .tdata,"awT",@progbits
+.balign 4
+__rcc_errno:
+  .zero 4
+
+.text
+.globl __errno_location
+__errno_location:
+  mov %fs:0, %rax
+  lea __rcc_errno@tpoff(%rax), %rax
+  ret
 
 .globl __sys_write
 __sys_write:
@@ -3013,7 +3031,10 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
     let mut out: Vec<Object> = Vec::new();
 
     let crt = match abi {
-        Abi::SysV => assembler::assemble(CRT_SYSV).map_err(|e| format!("runtime crt0: {}", e))?,
+        Abi::SysV => {
+            let src = format!("{}\n{}", CRT_SYSV, ATOMIC_SYSV_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
         Abi::Win64 => assembler::assemble(CRT_WIN).map_err(|e| format!("runtime crt0: {}", e))?,
         Abi::A64 => a64::crt().map_err(|e| format!("runtime crt0 (a64): {}", e))?,
         Abi::Darwin => {
@@ -3195,6 +3216,154 @@ __rcc_vla:
   ret
 "#;
 
+/// x86-64 atomics for <stdatomic.h>.  Every read-modify-write is a locked
+/// compare-and-swap loop, so the operations stay atomic between threads without
+/// needing a library.  The 32-bit variants work on `int`/`unsigned` objects and
+/// the 64-bit ones on `long`/pointers.
+const ATOMIC_SYSV_ASM: &str = r#"
+.text
+.globl __rcc_atomic_add64
+__rcc_atomic_add64:
+  mov (%rdi), %rax
+.Latom_a64:
+  mov %rax, %rdx
+  add %rsi, %rdx
+  lock cmpxchg %rdx, (%rdi)
+  jne .Latom_a64
+  ret
+
+.globl __rcc_atomic_add32
+__rcc_atomic_add32:
+  mov (%rdi), %eax
+.Latom_a32:
+  mov %eax, %edx
+  add %esi, %edx
+  lock cmpxchg %edx, (%rdi)
+  jne .Latom_a32
+  ret
+
+.globl __rcc_atomic_sub64
+__rcc_atomic_sub64:
+  mov (%rdi), %rax
+.Latom_s64:
+  mov %rax, %rdx
+  sub %rsi, %rdx
+  lock cmpxchg %rdx, (%rdi)
+  jne .Latom_s64
+  ret
+
+.globl __rcc_atomic_sub32
+__rcc_atomic_sub32:
+  mov (%rdi), %eax
+.Latom_s32:
+  mov %eax, %edx
+  sub %esi, %edx
+  lock cmpxchg %edx, (%rdi)
+  jne .Latom_s32
+  ret
+
+.globl __rcc_atomic_or64
+__rcc_atomic_or64:
+  mov (%rdi), %rax
+.Latom_o64:
+  mov %rax, %rdx
+  or %rsi, %rdx
+  lock cmpxchg %rdx, (%rdi)
+  jne .Latom_o64
+  ret
+
+.globl __rcc_atomic_or32
+__rcc_atomic_or32:
+  mov (%rdi), %eax
+.Latom_o32:
+  mov %eax, %edx
+  or %esi, %edx
+  lock cmpxchg %edx, (%rdi)
+  jne .Latom_o32
+  ret
+
+.globl __rcc_atomic_and64
+__rcc_atomic_and64:
+  mov (%rdi), %rax
+.Latom_n64:
+  mov %rax, %rdx
+  and %rsi, %rdx
+  lock cmpxchg %rdx, (%rdi)
+  jne .Latom_n64
+  ret
+
+.globl __rcc_atomic_and32
+__rcc_atomic_and32:
+  mov (%rdi), %eax
+.Latom_n32:
+  mov %eax, %edx
+  and %esi, %edx
+  lock cmpxchg %edx, (%rdi)
+  jne .Latom_n32
+  ret
+
+.globl __rcc_atomic_xor64
+__rcc_atomic_xor64:
+  mov (%rdi), %rax
+.Latom_x64:
+  mov %rax, %rdx
+  xor %rsi, %rdx
+  lock cmpxchg %rdx, (%rdi)
+  jne .Latom_x64
+  ret
+
+.globl __rcc_atomic_xor32
+__rcc_atomic_xor32:
+  mov (%rdi), %eax
+.Latom_x32:
+  mov %eax, %edx
+  xor %esi, %edx
+  lock cmpxchg %edx, (%rdi)
+  jne .Latom_x32
+  ret
+
+.globl __rcc_atomic_xchg64
+__rcc_atomic_xchg64:
+  mov %rsi, %rax
+  lock xchg %rax, (%rdi)
+  ret
+
+.globl __rcc_atomic_xchg32
+__rcc_atomic_xchg32:
+  mov %esi, %eax
+  lock xchg %eax, (%rdi)
+  ret
+
+.globl __rcc_atomic_cas64
+__rcc_atomic_cas64:
+  mov (%rsi), %rax
+  lock cmpxchg %rdx, (%rdi)
+  je .Latom_c64
+  mov %rax, (%rsi)
+  xor %eax, %eax
+  ret
+.Latom_c64:
+  mov $1, %eax
+  ret
+
+.globl __rcc_atomic_cas32
+__rcc_atomic_cas32:
+  mov (%rsi), %eax
+  lock cmpxchg %edx, (%rdi)
+  je .Latom_c32
+  mov %eax, (%rsi)
+  xor %eax, %eax
+  ret
+.Latom_c32:
+  mov $1, %eax
+  ret
+
+.globl __rcc_atomic_fence
+__rcc_atomic_fence:
+  mfence
+  ret
+"#;
+
 /// Object fragments for a dynamically linked SysV program: the codegen helper
 /// routines only, no C library.
 pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {
@@ -3214,5 +3383,7 @@ pub fn helpers(abi: Abi) -> Result<Vec<Object>, String> {
     let c = assembler::assemble(&asm).map_err(|e| format!("runtime helpers (assemble): {}", e))?;
     let v = assembler::assemble(HELPERS_SYSV_ASM)
         .map_err(|e| format!("runtime helpers (assemble vla): {}", e))?;
-    Ok(vec![c, v])
+    let a = assembler::assemble(ATOMIC_SYSV_ASM)
+        .map_err(|e| format!("runtime helpers (assemble atomics): {}", e))?;
+    Ok(vec![c, v, a])
 }

@@ -51,6 +51,19 @@ fn code_of(msg: &str) -> (&'static str, &'static str) {
         return ("E0101", "a name is used that is not declared in this scope");
     }
     if m.contains("undefined symbol") {
+        // The thread library is a separate C library component that only the
+        // dynamic link provides, so say that instead of a bare symbol error.
+        if m.contains("'pthread_")
+            || m.contains("'thrd_")
+            || m.contains("'mtx_")
+            || m.contains("'cnd_")
+            || m.contains("'tss_")
+        {
+            return (
+                "E0102",
+                "pthreads come from the shared C library; link without -static",
+            );
+        }
         return (
             "E0102",
             "the linker could not resolve a symbol; declare it or add the definition",

@@ -45,6 +45,10 @@ DIVZERO_SKIP = {"t56_divzero"} if (WIN or TARGET) else set()
 # and fseek()/ftell()/rewind() are backed by x86-64 Linux syscalls; other
 # backends return documented error values (see C23-MATRIX.md). Cross/PE skip.
 X64_SYSV_SKIP = {"t59_c23_predef", "t78_c23_time", "t79_c23_stdio", "t91_c23_getenv"} if (WIN or TARGET) else set()
+# pthreads and real thread-local storage are provided by the system library,
+# which only the dynamic Linux x86-64 target links against. Cross and PE
+# targets report an explicit diagnostic instead.
+PTHREAD_SKIP = {"t105_pthread", "t106_atomic"} if (WIN or TARGET) else set()
 # armv7 variadic-ABI limit: passing a double to printf in the same call as
 # several integer args exceeds the backend's register budget.
 ARM7_FLOAT_SKIP = {"t85_c23_scanf"} if TARGET.startswith("armv7") else set()
@@ -558,6 +562,10 @@ def main():
         if base in X64_SYSV_SKIP:
             skip += 1
             print(f"  SKIP  {base} (x64-SysV syscall feature)")
+            continue
+        if base in PTHREAD_SKIP:
+            skip += 1
+            print(f"  SKIP  {base} (pthreads need the dynamic runtime)" )
             continue
         if base in ARM7_FLOAT_SKIP:
             skip += 1

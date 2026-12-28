@@ -178,6 +178,22 @@ on 32-bit backends no longer silently truncates; it raises an explicit E0400
 block. Selection final12: 19 REAL_PASS / 1 ASM_SWALLOW / 20 FAIL (47.5%);
 dual-kernel r10: 3.16.56 and 3.2.78 each 13/13, zero regression against r9.
 
+1.4.8 makes threads real on x86-64 System V. `_Thread_local` and `__thread`
+were silently treated as ordinary globals; the assembler now knows the
+`.tdata`/`.tbss` sections and the `%fs:` operand form, `@tpoff` becomes a
+dedicated relocation, and the linker writes a `PT_TLS` segment in both the
+static and the dynamic writer, with the thread pointer installed by crt0
+(`arch_prctl(ARCH_SET_FS)`) in static mode. The offset rule matches what ld
+computes, `tpoff = offset - align_up(memsz, align)`, which was confirmed with
+gcc probes and with a `-S` + `as` + gcc link of the same source. `<pthread.h>`
+and `<threads.h>` declare the glibc ABI (correct struct sizes for mutex, cond,
+rwlock, attr, barrier), `<errno.h>` routes `errno` through
+`__errno_location`, and `<stdatomic.h>` read-modify-write operations are
+`lock cmpxchg` loops in the runtime, so four threads can share a counter
+without a mutex and each thread keeps its own TLS block. `-static` still has
+no threads and says so; the regression suite is 111 cases (t104 tiles TLS,
+t105 pthreads, t106 atomics).
+
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and
@@ -365,7 +381,7 @@ a C compiler for the Linux and Windows targets above.
 | Object | Bytes |
 |---|---|
 | hello world, x86-64, default (dynamic) | 8,528 |
-| hello world, x86-64, `-static` (self-contained) | 82,064 |
+| hello world, x86-64, `-static` (self-contained) | 82,068 |
 | hello world, x86-64 | 28,688 |
 | hello world, PE | 23,552 |
 | hello world, AArch64 | 32,784 |
@@ -421,7 +437,15 @@ stays freestanding.
   comma, ternary, all assignment operators, `switch` with fall-through,
   `goto`, labels, `break`/`continue`.
 * Storage: globals (initialised and zero-filled), `extern`, `static`,
-  `const`, local arrays and structs.
+  `const`, local arrays and structs, and real thread-local storage for
+  `_Thread_local`/`__thread` (the assembler emits `.tdata`/`.tbss`, `%fs:`
+  offsets carry `@tpoff`, and the linker writes a `PT_TLS` segment).
+* Threads: `<pthread.h>` and `<threads.h>` are declared against the glibc
+  ABI, so `pthread_create`/`pthread_join` and C11 `thrd_*`/`mtx_*`/`cnd_*`
+  resolve in the shared C library; `<errno.h>` gives every thread its own
+  `errno`, and `<stdatomic.h>` read-modify-write operations are locked
+  compare-and-swap loops. t105 (mutex counter) and t106 (atomics only) run
+  four threads and check both the totals and the per-thread slots.
 * I/O: `fopen`/`fclose`/`fwrite`/`fread`/`fprintf`/`printf`/`sprintf`/
   `snprintf`/`puts`/`putchar`/`getchar`/`perror`, plus the string and memory
   functions.
@@ -472,7 +496,15 @@ These are known and tracked:
   variadic one follows the System V MEMORY class and does.
 * `setjmp`/`longjmp` are real on x86-64 System V, and only in the contexts C
   allows (the controlling expression of `if` or `switch`, and an expression
-  statement). Threads and sockets are not in the bundled library.
+  statement).
+* Threads need the dynamic link: `pthread_*`, `thrd_*` and `mtx_*` live in the
+  shared C library, so `-static` reports `E0102` with that hint instead of
+  linking a broken binary. Thread-local storage itself works in both link
+  modes. `-c` objects still reject thread-local objects (E0400); link the
+  object with rcc instead of gcc.
+* Atomics are lock-free for int- and long-sized objects; `atomic_fetch_*` and
+  `atomic_compare_exchange_*` are `lock cmpxchg` loops, so a plain `++` on a
+  shared counter is still a race — use the atomic types.
 * `typeof_unqual` and `#embed` are not implemented.
 * `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
 * Bit-fields wider than their base type are rejected rather than truncated.
@@ -480,7 +512,7 @@ These are known and tracked:
 ## Tests
 
 ```
-python3 tests/run_tests.py                             # x86-64 host, 107/107, 0 skipped
+python3 tests/run_tests.py                             # x86-64 host, 111/111, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
   python3 tests/run_tests.py                           # 45/45, 7 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \

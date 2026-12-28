@@ -212,7 +212,14 @@ impl CodegenArm {
     }
 
     pub fn gen_program(mut self, prog: &Program) -> Result<crate::assembler::Object, String> {
-        for f in &prog.funcs {
+        for g in prog.globals.iter() {
+            if g.is_tls {
+                return Err(format!(
+                    "thread-local storage is not implemented for this target ('{}')",
+                    g.name
+                ));
+            }
+        }        for f in &prog.funcs {
             self.gen_func(f)?;
         }
         let strings = prog.strings.clone();

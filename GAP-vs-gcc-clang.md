@@ -38,8 +38,8 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 **C11**
 - `_Generic`: implemented (type selection plus default; the controlling expression is not evaluated; arrays and functions decay) [measured]
-- `_Atomic`: swallowed as a qualifier with no atomic semantics; `<stdatomic.h>` offers a **single-threaded** model (atomic types plus the full operation set, `memory_order` ignored) [audit + measured]
-- `_Thread_local` / `__thread`: single-threaded lowering to a static global or block static, because rcc has no pthreads so TLS equals static; full ELF TLS relocation is pending [measured]
+- `_Atomic`: swallowed as a qualifier with no atomic semantics; `<stdatomic.h>` now provides real operations (fetch_add/sub/or/and/xor, exchange, compare_exchange and flag are `lock cmpxchg` loops, fences are `mfence`), so int- and long-sized atomics are usable from several threads; `memory_order` is accepted and treated as sequentially consistent [measured]
+- `_Thread_local` / `__thread`: real ELF TLS on x86-64 System V (`.tdata`/`.tbss`, `@tpoff`, `PT_TLS`, `arch_prctl(ARCH_SET_FS)` in crt0), offsets equal to what `ld` derives; blocked with E0400 on the other backends and in `-c` objects [measured]
 - `_Complex` / `<complex.h>`: absent [audit]
 - `_Static_assert`: supported
 - `_Alignof`: supported; `_Alignas`: unsupported (E0204) [measured]
@@ -82,17 +82,17 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - `long double` ABI incompatible: the value is correct inside rcc code, but it crosses a call boundary as a pointer rather than in the x87 MEMORY class gcc uses
 - x87 text output uses the AT&T mnemonic order (subp/subrp, divp/divrp are reversed against Intel), which is what gas encodes, so -S files re-assemble correctly, and %Lf printed through glibc printf by that path matches gcc as well
 - Bit-field ABI details not fully aligned with GCC
-- No TLS relocation, no weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol)
+- No weak/alias semantics (the linker now resolves duplicate globals as "last definition wins" so a user object can override a libc symbol); TLS relocations exist for the x86-64 ELF writer only, which is what `-c` objects and the other backends still lack
 - Consequence of mixed linking: an rcc `.o` links fine under gcc (good), but not the other way round (see section 4)
 
 ## 4. Linking and object files
 
 - **Static libraries `.a` unsupported**: `rcc m.c libl.a` gives `undefined symbol` [measured]
-- **Dynamic linking unsupported entirely**: no `.so` output; `-shared` and `-fPIC` are accepted silently and do nothing [measured]
+- **No `.so` output**: `-shared` and `-fPIC` are accepted silently and do nothing. Executables are dynamically linked by default on x86-64 Linux, but an rcc-built DSO is still unsupported [measured]
 - **External `.o` files cannot be consumed by the rcc linker**: a gcc-compiled `.o` fed to rcc gives `undefined symbol` [measured]
 - The reverse direction works: an rcc `.o` is a GNU-compatible ELF relocatable and gcc links it normally [measured]
 - No PIE, no LTO, no `--gc-sections`, no symbol versions or version scripts, no complete `.init_array` semantics
-- Output traits: statically linked, no PT_INTERP, and not even a section header table [measured]
+- Output traits: `-static` products have no PT_INTERP and no section header table; the default dynamic product carries PT_INTERP, PT_DYNAMIC and PT_TLS as needed [measured]
 - `.s` assembles with the built-in assembler; a `-T` link script exists in embryo for freestanding work
 
 ## 5. Libraries (libc / libm)
@@ -106,7 +106,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 - stdlib: `system` returns -1 because there is no fork/exec, stated explicitly (`aligned_alloc`/`free_sized`/`free_aligned_sized`/`strtoul`/`strtoll`/`strtoull`/`strtod`/`atof`/`qsort`/`bsearch`/`atexit`/`getenv` are in; `aligned_alloc` honours align <= 8 only and `getenv` works on x64 only)
 - time: `sleep`, `usleep` (`time`/`clock`/`timespec_get` exist, real syscalls on x64, error values elsewhere)
 - POSIX: `open`/`read`/`write`/`close`/`stat`/`mmap` and friends (internal `__sys_*` helpers exist but are not exported)
-- Networking, threads, signals, locale and wide characters: entirely absent
+- Networking, signals, locale and wide characters: entirely absent; threads are available through `<pthread.h>`/`<threads.h>` in the default dynamic build only
 
 **Present**: printf/sprintf/snprintf/puts/putchar/getchar/scanf/sscanf/fscanf/fopen/fclose/fgetc/fputc/fgets/fputs/fread/fwrite/feof/fflush/remove/rename/perror, malloc/calloc/realloc/free/exit/abort/atoi/atol/strtol/abs/rand/srand, strlen/strcpy/strncpy/strcat/strcmp/strncmp/memcpy/memmove/memset/memcmp, assert/ctype/stdint/stddef/stdbool/stdbit/stdarg
 

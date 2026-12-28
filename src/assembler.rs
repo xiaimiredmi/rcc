@@ -8,6 +8,10 @@ pub const SEC_TEXT: u8 = 0;
 pub const SEC_RODATA: u8 = 1;
 pub const SEC_DATA: u8 = 2;
 pub const SEC_BSS: u8 = 3;
+/// Thread-local initialised data: copied into each thread's TLS block.
+pub const SEC_TDATA: u8 = 4;
+/// Thread-local zero-initialised data: zeroed in each thread's TLS block.
+pub const SEC_TBSS: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FixKind {
@@ -25,8 +29,11 @@ pub enum FixKind {
     A64AddLo12,
     /// ARMv7: the 24-bit relative offset of bl/blx
     ArmCall24,
-    /// ARMv7: movw + movt to load a symbol address (low 16 bits in the first word, high 16 bits in the second word).
+    /// 32-bit ARM: movw + movt to load a symbol address (low 16 bits in the first word, high 16 bits in the second word).
     ArmAddr16,
+    /// x86-64 thread-local offset: the value stored is `symbol_offset - tls_block_size`,
+    /// the displacement a `%fs:` access needs under the local-exec model.
+    TpOff32,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +51,12 @@ pub struct Object {
     pub rodata: Vec<u8>,
     pub data: Vec<u8>,
     pub bss: Vec<u8>,
+    pub tdata: Vec<u8>,
+    pub tbss: Vec<u8>,
+    /// Largest alignment requested inside each TLS section, so the linker can
+    /// place the whole section without breaking object alignment.
+    pub tdata_align: u64,
+    pub tbss_align: u64,
     pub labels: BTreeMap<String, (u8, u64)>,
     pub globals: BTreeSet<String>,
     pub fixups: Vec<Fixup>,
@@ -59,6 +72,8 @@ impl Object {
             SEC_TEXT => &self.text,
             SEC_RODATA => &self.rodata,
             SEC_DATA => &self.data,
+            SEC_TDATA => &self.tdata,
+            SEC_TBSS => &self.tbss,
             _ => &self.bss,
         }
     }
@@ -67,6 +82,8 @@ impl Object {
             SEC_TEXT => &mut self.text,
             SEC_RODATA => &mut self.rodata,
             SEC_DATA => &mut self.data,
+            SEC_TDATA => &mut self.tdata,
+            SEC_TBSS => &mut self.tbss,
             _ => &mut self.bss,
         }
     }
@@ -83,6 +100,8 @@ struct Mem {
     scale: u8,
     rip: bool,
     sym: Option<String>,
+    /// The `%fs:` segment override, used for thread-local accesses.
+    fs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +276,29 @@ fn parse_op(s: &str, line: usize) -> Result<Op, String> {
             None => Err(format!("line {}: bad immediate '{}'", line, t)),
         };
     }
+    // Thread-local access carries the %fs segment override: %fs:0 holds the
+    // thread pointer, and %fs:sym@tpoff reaches one TLS variable.
+    let mut fs = false;
+    if let Some(rest) = t.strip_prefix("%fs:") {
+        fs = true;
+        t = rest.trim();
+        if !t.contains('(') {
+            let disp = parse_int(t);
+            let sym = if disp.is_none() { Some(t.to_string()) } else { None };
+            if disp.is_none() && sym.is_none() {
+                return Err(format!("line {}: bad %fs operand '{}'", line, s));
+            }
+            return Ok(Op::Mem(Mem {
+                disp: disp.unwrap_or(0),
+                base: None,
+                index: None,
+                scale: 1,
+                rip: false,
+                sym,
+                fs,
+            }));
+        }
+    }
     // x87 stack reference: %st or %st(n)
     if let Some(rest) = t.strip_prefix("%st") {
         let rest = rest.trim();
@@ -271,7 +313,8 @@ fn parse_op(s: &str, line: usize) -> Result<Op, String> {
             }
         }
         return Err(format!("line {}: bad x87 register '{}'", line, t));
-    }    if t.starts_with('%') && !t.contains('(') {
+    }
+    if t.starts_with('%') && !t.contains('(') {
         let (n, sz) =
             reg_of(t).ok_or_else(|| format!("line {}: unknown register '{}'", line, t))?;
         return Ok(Op::Reg(n, sz));
@@ -290,6 +333,7 @@ fn parse_op(s: &str, line: usize) -> Result<Op, String> {
             scale: 1,
             rip: false,
             sym: None,
+            fs,
         };
         if !pre.is_empty() {
             match parse_int(pre) {
@@ -394,15 +438,20 @@ fn build_rm(
                 None => true,
                 Some(b) => (b & 7) == 4 || m.index.is_some(),
             };
-            let (modbits, disp) = match m.base {
-                None => (0u8, m.disp),
-                Some(b) => {
-                    if m.disp == 0 && (b & 7) != 5 {
-                        (0u8, 0i64)
-                    } else if m.disp >= -128 && m.disp <= 127 {
-                        (1u8, m.disp)
-                    } else {
-                        (2u8, m.disp)
+            let (modbits, disp) = if m.sym.is_some() {
+                // A symbol displacement always takes a full 32-bit field.
+                (2u8, m.disp)
+            } else {
+                match m.base {
+                    None => (0u8, m.disp),
+                    Some(b) => {
+                        if m.disp == 0 && (b & 7) != 5 {
+                            (0u8, 0i64)
+                        } else if m.disp >= -128 && m.disp <= 127 {
+                            (1u8, m.disp)
+                        } else {
+                            (2u8, m.disp)
+                        }
                     }
                 }
             };
@@ -432,6 +481,7 @@ fn build_rm(
             } else if let Some(b) = m.base {
                 rex_b = b & 8;
             }
+            let fix_pos = buf.len();
             match modbits {
                 1 => buf.push(disp as u8),
                 2 => buf.extend_from_slice(&(disp as i32).to_le_bytes()),
@@ -441,7 +491,22 @@ fn build_rm(
                     }
                 }
             }
-            Ok((rex_b, rex_x, buf, None))
+            let fix = match &m.sym {
+                Some(s) => {
+                    let (name, kind) = match s.strip_suffix("@tpoff") {
+                        Some(n) => (n.to_string(), FixKind::TpOff32),
+                        None => (s.clone(), FixKind::Abs32),
+                    };
+                    Some(FixInfo {
+                        pos: fix_pos,
+                        sym: name,
+                        kind,
+                        addend: m.disp,
+                    })
+                }
+                None => None,
+            };
+            Ok((rex_b, rex_x, buf, fix))
         }
         _ => Err(format!("line {}: operand cannot be encoded here", line)),
     }
@@ -521,9 +586,15 @@ impl St {
             ".text" => self.cur = SEC_TEXT,
             ".data" => self.cur = SEC_DATA,
             ".bss" => self.cur = SEC_BSS,
+            ".tdata" => self.cur = SEC_TDATA,
+            ".tbss" => self.cur = SEC_TBSS,
             ".section" | ".pushsection" => {
                 if arg.contains("note") {
                     // ignore
+                } else if arg.contains("tdata") {
+                    self.cur = SEC_TDATA;
+                } else if arg.contains("tbss") {
+                    self.cur = SEC_TBSS;
                 } else if arg.contains("rodata") {
                     self.cur = SEC_RODATA;
                 } else if arg.contains("bss") {
@@ -568,6 +639,11 @@ impl St {
                 let v = self.obj.sec_mut(sec);
                 for _ in 0..pad {
                     v.push(0);
+                }
+                match sec {
+                    SEC_TDATA => self.obj.tdata_align = self.obj.tdata_align.max(n),
+                    SEC_TBSS => self.obj.tbss_align = self.obj.tbss_align.max(n),
+                    _ => {}
                 }
             }
             ".zero" | ".space" | ".skip" => {
@@ -662,6 +738,9 @@ impl St {
     fn enc(&mut self, w: u8, opcodes: &[u8], reg_field: u8, rm: &Op) -> Result<(), String> {
         let (rb, rx, rmbuf, fix) = build_rm(reg_field, rm, self.line)?;
         let mut buf = Vec::new();
+        if matches!(rm, Op::Mem(m) if m.fs) {
+            buf.push(0x64);
+        }
         if w == 2 {
             buf.push(0x66);
         }
@@ -691,6 +770,9 @@ impl St {
     ) -> Result<(), String> {
         let (rb, rx, rmbuf, fix) = build_rm(ext, rm, self.line)?;
         let mut buf = Vec::new();
+        if matches!(rm, Op::Mem(m) if m.fs) {
+            buf.push(0x64);
+        }
         if w == 2 {
             buf.push(0x66);
         }
@@ -1090,19 +1172,15 @@ impl St {
         }
 
         if mn == "lock" {
-            let sub = rest.to_ascii_lowercase();
-            let mut it = sub.splitn(2, char::is_whitespace);
-            let sm = it.next().unwrap_or("");
-            let srest = it.next().unwrap_or("").trim();
-            let sops = split_ops(srest, self.line)?;
-            match sm {
-                "bt" | "bts" | "btr" | "btc" => {
-                    self.push_bytes(&[0xF0], None);
-                    self.encode_bitop(sm, &sops)?;
-                }
-                _ => return Err(format!("line {}: unsupported 'lock {}'", self.line, sm)),
+            // The prefix is emitted first, then the instruction it guards is
+            // encoded by the regular path, so every read-modify-write form the
+            // assembler knows also has a locked variant.
+            let sub = rest.trim().to_string();
+            if sub.is_empty() {
+                return Err(format!("line {}: 'lock' needs an instruction", self.line));
             }
-            return Ok(());
+            self.push_bytes(&[0xF0], None);
+            return self.insn(&sub);
         }
 
         let ops = split_ops(rest, self.line)?;
@@ -1162,6 +1240,18 @@ impl St {
                 self.push_bytes(&[0xF4], None);
                 return Ok(());
             }
+            "mfence" => {
+                self.push_bytes(&[0x0F, 0xAE, 0xF0], None);
+                return Ok(());
+            }
+            "lfence" => {
+                self.push_bytes(&[0x0F, 0xAE, 0xE8], None);
+                return Ok(());
+            }
+            "pause" => {
+                self.push_bytes(&[0xF3, 0x90], None);
+                return Ok(());
+            }
             "cld" => {
                 self.push_bytes(&[0xFC], None);
                 return Ok(());
@@ -1216,6 +1306,40 @@ impl St {
                 return Ok(());
             }
             return Err(format!("line {}: bad movabs form", self.line));
+        }
+
+        if base == "xchg" || base == "cmpxchg" {
+            let w = sw.unwrap_or_else(|| reg_size(&ops));
+            if ops.len() != 2 {
+                return Err(format!("line {}: {} needs 2 operands", self.line, base));
+            }
+            // AT&T order is `src, dst`. One operand is the register that the
+            // modrm reg field carries, the other is the memory or register
+            // operand encoded in modrm.
+            let (reg, rmop) = match (&ops[0], &ops[1]) {
+                (Op::Reg(n, _), Op::Mem(_)) => (*n, ops[1].clone()),
+                (Op::Mem(_), Op::Reg(n, _)) => (*n, ops[0].clone()),
+                (Op::Reg(n1, _), Op::Reg(n2, _)) => (*n2, Op::Reg(*n1, w)),
+                _ => {
+                    return Err(format!(
+                        "line {}: {} needs a register operand",
+                        self.line, base
+                    ))
+                }
+            };
+            let opcodes: &[u8] = if base == "xchg" {
+                if w == 1 {
+                    &[0x86]
+                } else {
+                    &[0x87]
+                }
+            } else if w == 1 {
+                &[0x0F, 0xB0]
+            } else {
+                &[0x0F, 0xB1]
+            };
+            self.enc(w, opcodes, reg, &rmop)?;
+            return Ok(());
         }
 
         if base == "lea" {
