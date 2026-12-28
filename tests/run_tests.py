@@ -100,6 +100,22 @@ def neg_gate(ok, fail):
         else:
             ok += 1
             print(f"  PASS  {base} (explicit diagnostic)")
+    # The thread features are x86-64 only, so the gates that pin their
+    # diagnostics are checked on the targets that must refuse them.
+    if CROSS_TARGET:
+        for base, needle in [("neg_tls", "thread-local storage is not implemented for this target"),
+                             ("neg_atomic", "atomic operations are not implemented for this target")]:
+            src = os.path.join(ROOT, "tests", "c23", base + ".c")
+            rc, so, se = run([RCC] + EXTRA + ["--std=c23", "-o", os.path.join(OUT, base + ".neg"), src])
+            if rc == 0:
+                fail += 1
+                print(f"  FAIL  {base} (expected a diagnostic, compiled clean)")
+            elif needle not in se:
+                fail += 1
+                print(f"  FAIL  {base} (diagnostic missing '{needle}'):\n{se.strip()[:300]}\n")
+            else:
+                ok += 1
+                print(f"  PASS  {base} (explicit diagnostic)")
     return ok, fail
 
 

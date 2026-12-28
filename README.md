@@ -611,11 +611,11 @@ These are known and tracked:
 ```
 python3 tests/run_tests.py                             # x86-64 host, 112/112, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
-  python3 tests/run_tests.py                           # 88/88, 22 skipped (ILP32 + t46/t50/t54/t55)
+  python3 tests/run_tests.py                           # 90/90, 22 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \
-  python3 tests/run_tests.py                           # 96/96, 14 skipped (thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 98/98, 14 skipped (thread, atomic and long double cases)
 RCC_TARGET=armv7 RCC_RUNNER=qemu-arm-static \
-  python3 tests/run_tests.py                           # 87/87, 23 skipped (ILP32 + thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 89/89, 23 skipped (ILP32 + thread, atomic and long double cases)
 RCC_TARGET=windows WINE_BIN=wine64 \
   python3 tests/run_tests.py                           # PE32+ under wine (last run before t107: 49/49, t46/t50/t54 skipped)
 RCC_TARGET=win32 WINE_BIN=wine \
