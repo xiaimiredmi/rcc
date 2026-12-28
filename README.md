@@ -404,8 +404,8 @@ arithmetic.
   resolution.
 * `stdarg.h` / varargs ABI: only a stack `char*` model; SysV register save
   area / Win64 shadow space are not spilled or restored.
-* `setjmp`/`longjmp`: provided on x86-64 System V only; other backends ship no
-  setjmp/longjmp symbols.
+* `setjmp`/`longjmp`: implemented on all six targets; `sigsetjmp`,
+  `_setjmp` and the signal mask are absent.
 * `typeof_unqual` and `#embed` are not implemented.
 * Remaining selection blockers: `#error` x16 (word-length/HZ assertions).
 
@@ -587,21 +587,24 @@ These are known and tracked:
   everywhere else. A prototyped argument or a return value uses the private
   convention above, so it does not interoperate with a gcc-built object; a
   variadic one follows the System V MEMORY class and does.
-* `setjmp`/`longjmp` are real on x86-64 System V, and only in the contexts C
+* `setjmp`/`longjmp` are real on every backend, and only in the contexts C
   allows (the controlling expression of `if` or `switch`, and an expression
-  statement).
+  statement). A jump out of a nested call is supported.
 * Threads need the dynamic link: `pthread_*`, `thrd_*` and `mtx_*` live in the
   shared C library, so `-static` reports `E0102` with that hint instead of
-  linking a broken binary. Thread-local storage itself works in both link
-  modes, and a `-c` object carries `.tdata`/`.tbss` plus `R_X86_64_TPOFF32`
-  relocations, so gcc can link it; when such an object uses
+  linking a broken binary. Thread-local storage works in both link modes on the
+  x86-64 targets, and a `-c` object carries `.tdata`/`.tbss` plus
+  `R_X86_64_TPOFF32` relocations, so gcc can link it; when such an object uses
   `<stdatomic.h>` it also carries a local copy of the locked helpers, which
-  is why it is about 1.4 KB larger than a plain object.
+  is why it is about 1.4 KB larger than a plain object. On i386, aarch64 and
+  armv7 a thread-local object is refused with an explicit diagnostic.
 * Atomics are lock-free for int- and long-sized objects; `atomic_fetch_*` and
   `atomic_compare_exchange_*` are `lock cmpxchg` loops, so a plain `++` on a
   shared counter is still a race — use the atomic types. The helpers exist for
   both x86-64 ABIs (System V and Windows), and a `-c` object for either target
-  carries the matching copy.
+  carries the matching copy. On i386, aarch64 and armv7 an atomic
+  read-modify-write is refused with an explicit diagnostic naming the missing
+  helper.
 * `typeof_unqual` and `#embed` are not implemented.
 * `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
 * Bit-fields wider than their base type are rejected rather than truncated.

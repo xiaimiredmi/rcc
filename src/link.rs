@@ -2868,12 +2868,6 @@ pub fn read_rel_elf(path: &str) -> Result<(Object, crate::codegen::Abi), String>
                 FixKind::Pc32 | FixKind::Plt32 => addend + 4,
                 _ => addend,
             };
-            if std::env::var_os("RCC_OBJDBG").is_some() {
-                eprintln!(
-                    "objdbg {} sec={} off={:#x} vor={} type={} addend={} raw={} rela={}",
-                    path, target, off, name, ty, addend, addend, rela
-                );
-            }
             obj.fixups.push(Fixup { sec: target, off, sym: name, kind, addend });
             let _ = i;
         }
