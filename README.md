@@ -61,6 +61,10 @@ rcc --target=i386 app.c         # 32-bit ELF
 rcc --target=armv7 app.c        # 32-bit ARM ELF
 ```
 
+The `.c` suffix is optional: an input is C source unless it is an object
+(`.o`), an archive (`.a`) or assembly (`.s`), so `rcc hello`, `rcc hello.txt`
+and `rcc hello.c` all compile the same file.
+
 > **PowerShell note:** Windows PowerShell does not search the current directory
 > for executables, so run a freshly built program as `.\a.exe` (or `.\c.exe`).
 > Typing just `a.exe` reports "the term 'a.exe' is not recognized". Plain

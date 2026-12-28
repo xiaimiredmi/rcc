@@ -248,7 +248,8 @@ fn usage() {
          -l<lib> / -L<dir>  libraries and library paths\n  \
          -v                 show the commands being run\n  \
          --where            print the installed root directory\n  \
-         --version          print version and build id\n\n         -S output is rewritten per target: Linux ELF, Windows COFF.",
+         --version          print version and build id\n\n         an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
+         -S output is rewritten per target: Linux ELF, Windows COFF.",
         version_line()
     );
 }
@@ -520,7 +521,10 @@ fn first_source(args: &[String]) -> Option<String> {
         if a.starts_with('-') {
             continue;
         }
-        if a.ends_with(".c") || a.ends_with(".i") || a.ends_with(".h") {
+        let lower = a.to_ascii_lowercase();
+        // Anything that is not an object, an archive or assembly is C source,
+        // so a diagnostic can point at `hello` just as well as at `hello.c`.
+        if !lower.ends_with(".o") && !lower.ends_with(".a") && !lower.ends_with(".s") {
             return Some(a.clone());
         }
     }
@@ -821,7 +825,14 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut deps_rules: Vec<(String, String)> = Vec::new();
 
     for input in &o.inputs {
-        if input.ends_with(".c") {
+        // The suffix decides how an input is read, not what it may be called:
+        // `.o`/`.a` are objects and archives, `.s` is assembly, and every other
+        // name - with or without an extension - is C source. A file called
+        // `hello`, `hello.txt` or `prog.c` therefore builds the same way.
+        let lower = input.to_ascii_lowercase();
+        let is_object = lower.ends_with(".o") || lower.ends_with(".a");
+        let is_asm = lower.ends_with(".s");
+        if !is_object && !is_asm {
             c_count += 1;
 
             let mut pp = Preprocessor::new(include_dirs.clone());
@@ -1026,9 +1037,9 @@ fn run(args: &[String]) -> Result<(), String> {
             if o.emit != Emit::Object {
                 objects.push(obj);
             }
-        } else if input.ends_with(".o") || input.ends_with(".a") {
+        } else if is_object {
             objects.push(input.clone());
-        } else if input.ends_with(".s") || input.ends_with(".S") {
+        } else if is_asm {
             if o.internal && o.emit == Emit::Link {
                 let src = std::fs::read_to_string(input).map_err(|e| e.to_string())?;
                 let obj = assembler::assemble(&src).map_err(|e| format!("{}: {}", input, e))?;
@@ -1042,8 +1053,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 .to_string();
             assemble(input, &obj, o.abi, o.verbose)?;
             objects.push(obj);
-        } else {
-            return Err(format!("unsupported input file: {}", input));
         }
     }
 
