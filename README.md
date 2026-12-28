@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.9
+ rcc 1.4.10
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.9-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.10-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.9
+rcc --where                             # /usr/lib/rcc/1.4.10
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.9/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.9/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.9/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.9\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.9\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.10/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.10/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.10/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.10\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.10\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -243,21 +243,22 @@ pointer size from the target before it builds the runtime, and the variadic
 output of an AArch64/ARMv7/i386 object matches the same source compiled
 directly.
 
-Unreleased (after 1.4.9): `unlink` and `_unlink` are real runtime entry points on
-every backend (`DeleteFileA` on the Windows targets, the `unlink` syscall on
-POSIX), with `<unistd.h>` and `<io.h>` supplying the declarations, so a source
-file that includes `<io.h>` and calls `unlink` compiles and links exactly like
-it does under clang-cl, and the same file still builds on Linux, aarch64, armv7
-and i386. Regression case t109 covers it on all four targets. Diagnostics gained
-the pieces that make a failure locatable without counting characters: the header
-is now `file:line:column`, the snippet is indented under a gutter with the
-line number, the caret spans the whole offending token instead of sitting on the
-first non-space column, the token itself is highlighted inside the source line,
-punctuation errors point at the token the parser found, and an undeclared
-standard function names the header that declares it. `--color=always` now paints
-the location and gutter bold cyan, the level and caret bold red and a suggested
-replacement bold green; `--fix-json` publishes the new `column` field and t51
-checks the palette.
+1.4.10 closes the two gaps that surfaced while using rcc on a real Windows box.
+First, `unlink` and `_unlink` are real runtime entry points on every backend
+(`DeleteFileA` on the Windows targets, the `unlink` syscall on POSIX), with
+`<unistd.h>` and `<io.h>` supplying the declarations, so a source file that
+includes `<io.h>` and calls `unlink` compiles and links exactly like it does
+under clang-cl, and the same file still builds on Linux, aarch64, armv7 and
+i386. Regression case t109 covers it on all four targets. Second, diagnostics
+gained the pieces that make a failure locatable without counting characters:
+the header is now `file:line:column`, the snippet is indented under a gutter
+with the line number, the caret spans the whole offending token instead of
+sitting on the first non-space column, the token itself is highlighted inside
+the source line, punctuation errors point at the token the parser found, and an
+undeclared standard function names the header that declares it. `--color=always`
+now paints the location and gutter bold cyan, the level and caret bold red and a
+suggested replacement bold green; `--fix-json` publishes the new `column` field
+and t51 checks the palette.
 
 ## Kernel compatibility (3.x)
 

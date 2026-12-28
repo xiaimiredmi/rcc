@@ -1,6 +1,6 @@
 [package]
 name = "rcc"
-version = "1.4.9"
+version = "1.4.10"
 edition = "2021"
 description = "A small C compiler written in Rust, targeting x86-64 SysV"
 

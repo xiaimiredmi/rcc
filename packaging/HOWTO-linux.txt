@@ -4,17 +4,17 @@ rcc on Linux - quick guide
 1. Install (pick one)
 
    a) deb package, Debian/Ubuntu/Kylin/Deepin/Raspberry Pi OS
-        sudo dpkg -i rcc_1.4.9-1_amd64.deb      # _arm64 _i386 _armhf
-      binary : /usr/lib/rcc/1.4.9/rcc
-      include: /usr/lib/rcc/1.4.9/include
+        sudo dpkg -i rcc_1.4.10-1_amd64.deb      # _arm64 _i386 _armhf
+      binary : /usr/lib/rcc/1.4.10/rcc
+      include: /usr/lib/rcc/1.4.10/include
       entry  : /usr/bin/rcc (symlink)
       no dependencies, the binary is fully static.
 
    b) installer script, any distribution
         tar xzf rcc-linux.tar.gz && cd rcc-linux
         sh install.sh
-      root  -> /usr/lib/rcc/1.4.9   + /usr/bin/rcc
-      user  -> ~/.local/lib/rcc/1.4.9 + ~/.local/bin/rcc
+      root  -> /usr/lib/rcc/1.4.10   + /usr/bin/rcc
+      user  -> ~/.local/lib/rcc/1.4.10 + ~/.local/bin/rcc
       RCC_HOME=/your/dir sh install.sh   to force a directory.
 
    c) no install at all
@@ -35,4 +35,4 @@ rcc on Linux - quick guide
 
 4. Uninstall
    sudo dpkg -r rcc
-   or: rm -rf /usr/lib/rcc/1.4.9 /usr/bin/rcc
+   or: rm -rf /usr/lib/rcc/1.4.10 /usr/bin/rcc

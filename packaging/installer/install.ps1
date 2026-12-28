@@ -16,7 +16,7 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 
-$default = Join-Path $env:LOCALAPPDATA 'rcc\1.4.9'
+$default = Join-Path $env:LOCALAPPDATA 'rcc\1.4.10'
 
 $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
 $dlg.Description = 'Choose the installation directory for rcc'
