@@ -89,7 +89,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 
 - **Static libraries `.a` unsupported**: `rcc m.c libl.a` gives `undefined symbol` [measured]
 - **No `.so` output**: `-shared` and `-fPIC` are accepted silently and do nothing. Executables are dynamically linked by default on x86-64 Linux, but an rcc-built DSO is still unsupported [measured]
-- **External `.o` files cannot be consumed by the rcc linker**: a gcc-compiled `.o` fed to rcc gives `undefined symbol` [measured]
+- ~~External `.o` files cannot be consumed by the rcc linker~~ now an rcc-produced ELF object for x86-64, i386, AArch64 or ARMv7 is read back by the builtin linker (`.symtab`, `.bss`, `.tdata`, REL and RELA), and `rcc a.o b.o -o prog` infers the target from the object. A gcc-compiled `.o` is still rejected with a clear English error [measured]
 - The reverse direction works: an rcc `.o` is a GNU-compatible ELF relocatable and gcc links it normally [measured]
 - No PIE, no LTO, no `--gc-sections`, no symbol versions or version scripts, no complete `.init_array` semantics
 - Output traits: `-static` products have no PT_INTERP and no section header table; the default dynamic product carries PT_INTERP, PT_DYNAMIC and PT_TLS as needed [measured]
@@ -147,6 +147,7 @@ used to take the wrong branch. That was the single largest cause of "does not co
 ## 8. Backends and platforms
 
 - Present: linux x86-64, linux i386 (musl), linux aarch64 (musl), linux armv7 (musleabihf), win64 PE32+, win32 PE32
+- `-c` writes a relocatable object for every one of those targets: ELF64 (x86-64, AArch64), ELF32 (i386, ARMv7, with REL entries and ARM attributes) and COFF (win64, win32), all written by rcc itself [measured]
 - Absent: macOS (excluded by design), C++/ObjC (excluded by design), RISC-V / PowerPC / MIPS / s390x / wasm / SPARC, and big-endian targets
 - win32 PE32 has **never actually executed** (no wine32 in the sandbox); only compile and link were verified [doc]
 - Freestanding support is a `-T` script in embryo

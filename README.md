@@ -216,6 +216,33 @@ there: before, the helpers only followed System V, so a Windows program using
 atomics failed to link, and an object that carried a local copy called a helper
 that read the wrong registers.
 
+`-c` now writes an object for every target rcc supports, not only x86-64. The
+ELF writer covers 64-bit and 32-bit objects: `emachine` 62/183/3/40, RELA
+entries for x86-64 and AArch64, REL entries with the addend stored in the
+relocated field for i386 and ARM, 16-byte symbols and 40-byte section headers
+in 32-bit objects, `e_flags` `0x05000400` plus `.ARM.attributes` for ARMv7,
+and `R_AARCH64_ABS64` for pointers in data. `--target=windows -c` also writes a
+32-bit COFF object for `win32`. The three binary backends (i386, AArch64, ARMv7)
+used to accept `-c` and then write nothing; they now emit the object and exit 0.
+
+The builtin linker reads those objects back: `rcc a.o b.o -o prog` parses
+`.symtab`/`.strtab`, rebuilds labels, data fixups, `.bss` and `.tdata`, maps
+each relocation back to its internal kind, and infers the target from the
+object when `--target` is absent. Verified by linking `-c` output for x86-64,
+i386, AArch64 and ARMv7 and running the result (i386/ARMv7 under
+`qemu-i386-static` and `qemu-arm-static`, AArch64 under `qemu-aarch64-static`),
+and by linking the same object with gcc on x86-64 to confirm the object itself
+is well formed. Two defects surfaced and were fixed on the way: a REL entry
+carrying the addend it had read from the relocated field instead of from the
+section body, and ARM branch/MOVW relocations having their instruction word
+overwritten with the addend. A third one was older and only visible once
+objects were linked on a 32-bit target: the runtime was built with a 64-bit
+`long` whenever no translation unit had been parsed, so `printf` walked its
+variadic register save area with an 8-byte stride. The linker now sets the
+pointer size from the target before it builds the runtime, and the variadic
+output of an AArch64/ARMv7/i386 object matches the same source compiled
+directly.
+
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and

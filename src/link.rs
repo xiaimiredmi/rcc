@@ -1,7 +1,7 @@
 // Linker: merge several Objects and write an ELF64 executable directly (without invoking ld).
 
 use crate::assembler::{
-    FixKind, Object, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TBSS, SEC_TDATA, SEC_TEXT,
+    FixKind, Fixup, Object, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TBSS, SEC_TDATA, SEC_TEXT,
 };
 use std::collections::BTreeMap;
 
@@ -1402,15 +1402,37 @@ pub fn absorb_text(dst: &mut Object, src: Object) {
     }
 }
 
+/// Relocatable ELF object for the x86-64 System V target.
 pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
-    // section indices: 0=NULL 1=.text 2=.rodata 3=.data 4=.bss 5=.symtab 6=.strtab
-    //         7=.shstrtab 8=.rela.text 9=.rela.rodata 10=.rela.data 11=.note.GNU-stack
-    //         12=.tdata 13=.tbss 14=.rela.tdata (the last three only when the
-    // object holds thread-local objects)
+    write_rel_elf_machine(obj, crate::codegen::Abi::SysV, out)
+}
+
+/// Relocatable ELF object for any supported Linux target. 64-bit targets carry
+/// RELA sections with an explicit addend, 32-bit ones use REL and keep the
+/// addend in the field itself, as the psABI defines.
+pub fn write_rel_elf_machine(
+    obj: &Object,
+    abi: crate::codegen::Abi,
+    out: &str,
+) -> Result<(), String> {
+    use crate::codegen::Abi;
+    let (emachine, is32, eflags, arch_name) = match abi {
+        Abi::SysV => (62u16, false, 0u32, "x86-64"),
+        Abi::A64 => (183u16, false, 0u32, "aarch64"),
+        Abi::I386 => (3u16, true, 0u32, "i386"),
+        Abi::Arm7 => (40u16, true, 0x0500_0400u32, "armv7"),
+        _ => return Err("this target has no ELF object format".to_string()),
+    };
     let has_tls = !obj.tdata.is_empty() || !obj.tbss.is_empty();
+    if has_tls && is32 {
+        return Err("thread-local storage is not supported in a 32-bit ELF object".to_string());
+    }
+    let has_arm_attr = abi == Abi::Arm7;
     let shn_tdata = 12u16;
     let shn_tbss = 13u16;
     let shn_rela_tdata = 14u16;
+    let shn_arm_attr = 15u16;
+
     let mut shstr: Vec<u8> = vec![0];
     let mut add_shname = |s: &mut Vec<u8>, n: &str| -> u32 {
         let off = s.len() as u32;
@@ -1418,6 +1440,7 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
         s.push(0);
         off
     };
+    let rel_prefix = if is32 { ".rel" } else { ".rela" };
     let n_text = add_shname(&mut shstr, ".text");
     let n_rodata = add_shname(&mut shstr, ".rodata");
     let n_data = add_shname(&mut shstr, ".data");
@@ -1425,16 +1448,15 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     let n_symtab = add_shname(&mut shstr, ".symtab");
     let n_strtab = add_shname(&mut shstr, ".strtab");
     let n_shstrtab = add_shname(&mut shstr, ".shstrtab");
-    let n_rela_text = add_shname(&mut shstr, ".rela.text");
-    let n_rela_rodata = add_shname(&mut shstr, ".rela.rodata");
-    let n_rela_data = add_shname(&mut shstr, ".rela.data");
+    let n_rel_text = add_shname(&mut shstr, &format!("{}.text", rel_prefix));
+    let n_rel_rodata = add_shname(&mut shstr, &format!("{}.rodata", rel_prefix));
+    let n_rel_data = add_shname(&mut shstr, &format!("{}.data", rel_prefix));
     let n_note = add_shname(&mut shstr, ".note.GNU-stack");
     let n_tdata = add_shname(&mut shstr, ".tdata");
     let n_tbss = add_shname(&mut shstr, ".tbss");
-    let n_rela_tdata = add_shname(&mut shstr, ".rela.tdata");
+    let n_rela_tdata = add_shname(&mut shstr, &format!("{}.tdata", rel_prefix));
+    let n_arm_attr = add_shname(&mut shstr, ".ARM.attributes");
 
-    // A section index inside the object maps to a section header index in the
-    // file; the TLS fragments sit at the end so the existing indices stay put.
     let shndx_of = |sec: u8| -> u16 {
         match sec {
             SEC_TEXT => 1,
@@ -1447,8 +1469,7 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
         }
     };
 
-
-    // symbol table: locals first, globals after (required by ELF), and undefined symbols last
+    // symbol table: locals first, globals after (required by ELF), undefined last
     let mut strtab: Vec<u8> = vec![0];
     let mut add_str = |s: &mut Vec<u8>, n: &str| -> u32 {
         let off = s.len() as u32;
@@ -1475,13 +1496,19 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     undef.sort();
     undef.dedup();
 
+    let sym_entsize = if is32 { 16usize } else { 24usize };
     let mut idx: BTreeMap<String, u32> = BTreeMap::new();
-    let mut symtab: Vec<u8> = vec![0u8; 24]; // empty symbol
+    let mut symtab: Vec<u8> = vec![0u8; sym_entsize];
     let mut next = 1u32;
-    let mut emit_sym = |symtab: &mut Vec<u8>, strtab: &mut Vec<u8>, add_str: &mut dyn FnMut(&mut Vec<u8>, &str) -> u32, name: &str, bind: u8, sec: u8, off: u64, shndx: u16| {
+    let mut emit_sym = |symtab: &mut Vec<u8>,
+                        strtab: &mut Vec<u8>,
+                        add_str: &mut dyn FnMut(&mut Vec<u8>, &str) -> u32,
+                        name: &str,
+                        bind: u8,
+                        sec: u8,
+                        off: u64,
+                        shndx: u16| {
         let no = add_str(strtab, name);
-        // FUNC / OBJECT, and TLS for a thread-local object (the symbol type is
-        // what tells the static linker to treat its value as a block offset).
         let ty = if sec == SEC_TEXT {
             2u8
         } else if sec == SEC_TDATA || sec == SEC_TBSS {
@@ -1489,15 +1516,22 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
         } else {
             1u8
         };
-        let mut e = Vec::with_capacity(24);
+        let mut e = Vec::with_capacity(sym_entsize);
         e.extend_from_slice(&no.to_le_bytes());
-        e.push((bind << 4) | ty);
-        e.push(0);
-        e.extend_from_slice(&shndx.to_le_bytes());
-        e.extend_from_slice(&off.to_le_bytes());
-        e.extend_from_slice(&0u64.to_le_bytes());
+        if is32 {
+            e.extend_from_slice(&(off as u32).to_le_bytes());
+            e.extend_from_slice(&0u32.to_le_bytes());
+            e.push((bind << 4) | ty);
+            e.push(0);
+            e.extend_from_slice(&shndx.to_le_bytes());
+        } else {
+            e.push((bind << 4) | ty);
+            e.push(0);
+            e.extend_from_slice(&shndx.to_le_bytes());
+            e.extend_from_slice(&off.to_le_bytes());
+            e.extend_from_slice(&0u64.to_le_bytes());
+        }
         symtab.extend_from_slice(&e);
-        let _ = off;
     };
     for (name, sec, off) in locals.iter() {
         idx.insert((*name).clone(), next);
@@ -1516,27 +1550,19 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
         emit_sym(&mut symtab, &mut strtab, &mut add_str, name, 1, 255, 0, 0);
     }
 
-    // relocations: PC32 → R_X86_64_PC32(2), Abs64 → R_X86_64_64(1),
-    // TPOFF32 → R_X86_64_TPOFF32(23), which the static linker resolves against
-    // the TLS block it lays out for the whole program.
-    let mut rela: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    // bodies get the 32-bit REL addends patched in place
+    let mut bodies: [Vec<u8>; 4] = [
+        obj.text.clone(),
+        obj.rodata.clone(),
+        obj.data.clone(),
+        obj.tdata.clone(),
+    ];
+    let mut rel: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut rel_entries: [usize; 4] = [0, 0, 0, 0];
     for f in obj.fixups.iter() {
         let si = match idx.get(&f.sym) {
-            Some(v) => *v as u64,
+            Some(v) => *v,
             None => return Err(format!("internal: missing symbol '{}'", f.sym)),
-        };
-        let (ty, add) = match f.kind {
-            FixKind::Abs64 => (1u64, f.addend),
-            FixKind::Abs32 => (10u64, f.addend), // R_X86_64_32
-            FixKind::Pc32 => (2u64, f.addend - 4), // in ELF the P points at the field start
-            FixKind::Plt32 => (4u64, f.addend - 4), // R_X86_64_PLT32, PIE-friendly
-            FixKind::A64Call26 => (283u64, f.addend), // R_AARCH64_CALL26
-            FixKind::A64AdrpHi21 => (275u64, f.addend), // R_AARCH64_ADR_PREL_PG_HI21
-            FixKind::A64AddLo12 => (277u64, f.addend), // R_AARCH64_ADD_ABS_LO12_NC
-            FixKind::ArmCall24 | FixKind::ArmAddr16 => {
-                return Err("ARM relocation used in an x86-64 object".to_string())
-            }
-            FixKind::TpOff32 => (23u64, f.addend), // R_X86_64_TPOFF32
         };
         let slot = match f.sec {
             SEC_TEXT => 0,
@@ -1545,47 +1571,154 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
             SEC_TDATA => 3,
             _ => return Err("relocation in a section that cannot hold one".to_string()),
         };
-        rela[slot].extend_from_slice(&f.off.to_le_bytes());
-        rela[slot].extend_from_slice(&((si << 32) | ty).to_le_bytes());
-        rela[slot].extend_from_slice(&add.to_le_bytes());
+        let entries: Vec<(u64, u32)> = match (abi, f.kind) {
+            (Abi::SysV, FixKind::Abs64) => vec![(f.off, 1)],
+            (Abi::SysV, FixKind::Abs32) => vec![(f.off, 10)],
+            (Abi::SysV, FixKind::Pc32) => vec![(f.off, 2)],
+            (Abi::SysV, FixKind::Plt32) => vec![(f.off, 4)],
+            (Abi::SysV, FixKind::TpOff32) => vec![(f.off, 23)],
+            (Abi::A64, FixKind::A64Call26) => vec![(f.off, 283)],
+            (Abi::A64, FixKind::A64AdrpHi21) => vec![(f.off, 275)],
+            (Abi::A64, FixKind::A64AddLo12) => vec![(f.off, 277)],
+            (Abi::A64, FixKind::Abs64) => vec![(f.off, 257)],
+            (Abi::I386, FixKind::Pc32) | (Abi::I386, FixKind::Plt32) => vec![(f.off, 2)],
+            (Abi::I386, FixKind::Abs32) => vec![(f.off, 1)],
+            (Abi::Arm7, FixKind::ArmCall24) => vec![(f.off, 28)],
+            (Abi::Arm7, FixKind::Abs32) => vec![(f.off, 2)],
+            (Abi::Arm7, FixKind::ArmAddr16) => vec![(f.off, 43), (f.off + 4, 44)],
+            _ => {
+                return Err(format!(
+                    "relocation for '{}' is not supported in a {} object",
+                    f.sym, arch_name
+                ))
+            }
+        };
+        // the addend a 32-bit REL entry reads back, or the explicit RELA addend
+        let addend = match (abi, f.kind) {
+            (Abi::SysV, FixKind::Pc32) | (Abi::SysV, FixKind::Plt32) => f.addend - 4,
+            (Abi::SysV, _) => f.addend,
+            (Abi::I386, FixKind::Pc32) | (Abi::I386, FixKind::Plt32) => f.addend - 4,
+            (Abi::I386, FixKind::Abs32) => f.addend,
+            (Abi::Arm7, _) => {
+                if f.addend != 0 {
+                    return Err(format!(
+                        "relocation for '{}' carries an addend, which ARM REL objects cannot hold",
+                        f.sym
+                    ));
+                }
+                0
+            }
+            _ => f.addend,
+        };
+        if is32 && !matches!(f.kind, FixKind::ArmAddr16 | FixKind::ArmCall24) {
+            let o = f.off as usize;
+            if o + 4 > bodies[slot].len() {
+                return Err("reloc out of range".to_string());
+            }
+            let a = match i32::try_from(addend) {
+                Ok(v) => v,
+                Err(_) => return Err("reloc addend out of range".to_string()),
+            };
+            bodies[slot][o..o + 4].copy_from_slice(&a.to_le_bytes());
+        }
+        for (off, ty) in entries.iter() {
+            if is32 {
+                rel[slot].extend_from_slice(&(*off as u32).to_le_bytes());
+                rel[slot].extend_from_slice(&((si << 8) | ty).to_le_bytes());
+            } else {
+                rel[slot].extend_from_slice(&off.to_le_bytes());
+                rel[slot].extend_from_slice(&(((si as u64) << 32) | *ty as u64).to_le_bytes());
+                rel[slot].extend_from_slice(&addend.to_le_bytes());
+            }
+            rel_entries[slot] += 1;
+        }
+    }
+
+    // .ARM.attributes: the file says it is ARMv7-A code with the hard-float
+    // calling convention, which is what the backend emits
+    let mut arm_attr: Vec<u8> = Vec::new();
+    if has_arm_attr {
+        let mut attrs: Vec<u8> = Vec::new();
+        attrs.push(6);
+        attrs.push(10); // Tag_CPU_arch = v7
+        attrs.push(7);
+        attrs.push(b'A'); // Tag_CPU_arch_profile
+        attrs.push(8);
+        attrs.push(1); // Tag_ARM_ISA_use
+        attrs.push(10);
+        attrs.push(3); // Tag_FP_arch = VFPv3
+        attrs.push(28);
+        attrs.push(1); // Tag_ABI_VFP_args = hard float
+        let mut file_attrs: Vec<u8> = Vec::new();
+        file_attrs.push(1); // Tag_File
+        file_attrs.extend_from_slice(&((1 + 4 + attrs.len()) as u32).to_le_bytes());
+        file_attrs.extend_from_slice(&attrs);
+        let mut sub: Vec<u8> = Vec::new();
+        sub.push(b'A');
+        let body_len = 4 + 6 + file_attrs.len();
+        sub.extend_from_slice(&(body_len as u32).to_le_bytes());
+        sub.extend_from_slice(b"aeabi\0");
+        sub.extend_from_slice(&file_attrs);
+        arm_attr.extend_from_slice(&sub);
     }
 
     // write the file: section headers last
-    let mut f: Vec<u8> = vec![0u8; 64];
-    let mut sh: Vec<[u64; 10]> = Vec::new(); // type, flags, addr, off, size, link, info, align, entsize, name
-    let mut push_sec = |sh: &mut Vec<[u64; 10]>, name: u32, ty: u64, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
+    let ehsize = if is32 { 52usize } else { 64usize };
+    let mut f: Vec<u8> = vec![0u8; ehsize];
+    let mut sh: Vec<[u64; 10]> = Vec::new();
+    let mut push_sec = |sh: &mut Vec<[u64; 10]>,
+                        name: u32,
+                        ty: u64,
+                        flags: u64,
+                        off: u64,
+                        size: u64,
+                        link: u32,
+                        info: u32,
+                        align: u64,
+                        entsize: u64| {
         sh.push([name as u64, ty, flags, 0, off, size, link as u64, info as u64, align, entsize]);
     };
-    push_sec(&mut sh, 0, 0, 0, 0, 0, 0, 0, 0, 0); // NULL
+    push_sec(&mut sh, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 
     let align_to = |f: &mut Vec<u8>, a: u64| {
         while (f.len() as u64) % a != 0 {
             f.push(0);
         }
     };
+    let text_align = if is32 { 4u64 } else { 16u64 };
 
     let off_text = f.len() as u64;
-    f.extend_from_slice(&obj.text);
-    push_sec(&mut sh, n_text, 1, 6, off_text, obj.text.len() as u64, 0, 0, 16, 0);
+    f.extend_from_slice(&bodies[0]);
+    push_sec(&mut sh, n_text, 1, 6, off_text, bodies[0].len() as u64, 0, 0, text_align, 0);
 
     align_to(&mut f, 8);
     let off_rodata = f.len() as u64;
-    f.extend_from_slice(&obj.rodata);
-    push_sec(&mut sh, n_rodata, 1, 2, off_rodata, obj.rodata.len() as u64, 0, 0, 8, 0);
+    f.extend_from_slice(&bodies[1]);
+    push_sec(&mut sh, n_rodata, 1, 2, off_rodata, bodies[1].len() as u64, 0, 0, 8, 0);
 
     align_to(&mut f, 8);
     let off_data = f.len() as u64;
-    f.extend_from_slice(&obj.data);
-    push_sec(&mut sh, n_data, 1, 3, off_data, obj.data.len() as u64, 0, 0, 8, 0);
+    f.extend_from_slice(&bodies[2]);
+    push_sec(&mut sh, n_data, 1, 3, off_data, bodies[2].len() as u64, 0, 0, 8, 0);
 
-    // .bss occupies no file space; only its size is reported
     let off_bss = f.len() as u64;
     push_sec(&mut sh, n_bss, 8, 3, off_bss, obj.bss.len() as u64, 0, 0, 16, 0);
 
     align_to(&mut f, 8);
     let off_symtab = f.len() as u64;
     f.extend_from_slice(&symtab);
-    push_sec(&mut sh, n_symtab, 2, 0, off_symtab, symtab.len() as u64, 6, first_global, 8, 24);
+    push_sec(
+        &mut sh,
+        n_symtab,
+        2,
+        0,
+        off_symtab,
+        symtab.len() as u64,
+        6,
+        first_global,
+        if is32 { 4 } else { 8 },
+        sym_entsize as u64,
+    );
 
     let off_strtab = f.len() as u64;
     f.extend_from_slice(&strtab);
@@ -1595,38 +1728,42 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
     f.extend_from_slice(&shstr);
     push_sec(&mut sh, n_shstrtab, 3, 0, off_shstr, shstr.len() as u64, 0, 0, 1, 0);
 
-    // the three .rela sections: their sh_link points at symtab(5), sh_info points at the relocated section
-    let mut rela_offsets = [0u64; 3];
-    let mut rela_names = [n_rela_text, n_rela_rodata, n_rela_data];
-    let mut rela_targets = [1u32, 2, 3];
+    let rel_type: u64 = if is32 { 9 } else { 4 };
+    let rel_entsize: u64 = if is32 { 8 } else { 24 };
+    let rel_names = [n_rel_text, n_rel_rodata, n_rel_data];
+    let rel_targets = [1u32, 2, 3];
     for i in 0..3 {
-        align_to(&mut f, 8);
-        rela_offsets[i] = f.len() as u64;
-        f.extend_from_slice(&rela[i]);
-        let name = rela_names[i];
-        push_sec(&mut sh, name, 4, 0, rela_offsets[i], rela[i].len() as u64, 5, rela_targets[i], 8, 24);
+        align_to(&mut f, if is32 { 4 } else { 8 });
+        let off = f.len() as u64;
+        f.extend_from_slice(&rel[i]);
+        push_sec(
+            &mut sh,
+            rel_names[i],
+            rel_type,
+            0,
+            off,
+            rel[i].len() as u64,
+            5,
+            rel_targets[i],
+            if is32 { 4 } else { 8 },
+            rel_entsize,
+        );
     }
-
-    let _ = &mut rela_names;
 
     let off_note = f.len() as u64;
     push_sec(&mut sh, n_note, 1, 0, off_note, 0, 0, 0, 1, 0);
 
-    // Thread-local fragments come last so the indices above stay stable: the
-    // initialised part carries data, the zero part is NOBITS, and both are
-    // marked SHF_ALLOC|SHF_WRITE|SHF_TLS so the static linker collects them into
-    // the TLS block it lays out for the program.
     if has_tls {
         align_to(&mut f, obj.tdata_align.max(1));
         let off_tdata = f.len() as u64;
-        f.extend_from_slice(&obj.tdata);
+        f.extend_from_slice(&bodies[3]);
         push_sec(
             &mut sh,
             n_tdata,
             1,
             0x403,
             off_tdata,
-            obj.tdata.len() as u64,
+            bodies[3].len() as u64,
             0,
             0,
             obj.tdata_align.max(1),
@@ -1647,56 +1784,99 @@ pub fn write_rel_elf(obj: &Object, out: &str) -> Result<(), String> {
             0,
         );
 
-        if !rela[3].is_empty() {
+        if !rel[3].is_empty() {
             align_to(&mut f, 8);
             let off_rt = f.len() as u64;
-            f.extend_from_slice(&rela[3]);
+            f.extend_from_slice(&rel[3]);
             push_sec(
                 &mut sh,
                 n_rela_tdata,
-                4,
+                rel_type,
                 0,
                 off_rt,
-                rela[3].len() as u64,
+                rel[3].len() as u64,
                 5,
                 shn_tdata as u32,
                 8,
-                24,
+                rel_entsize,
             );
         }
     }
 
-    align_to(&mut f, 8);
-    let sh_off = f.len() as u64;
-    for e in sh.iter() {
-        f.extend_from_slice(&(e[0] as u32).to_le_bytes()); // sh_name
-        f.extend_from_slice(&(e[1] as u32).to_le_bytes()); // sh_type
-        f.extend_from_slice(&e[2].to_le_bytes()); // sh_flags
-        f.extend_from_slice(&e[3].to_le_bytes()); // sh_addr
-        f.extend_from_slice(&e[4].to_le_bytes()); // sh_offset
-        f.extend_from_slice(&e[5].to_le_bytes()); // sh_size
-        f.extend_from_slice(&(e[6] as u32).to_le_bytes()); // sh_link
-        f.extend_from_slice(&(e[7] as u32).to_le_bytes()); // sh_info
-        f.extend_from_slice(&e[8].to_le_bytes()); // sh_addralign
-        f.extend_from_slice(&e[9].to_le_bytes()); // sh_entsize
+    if has_arm_attr {
+        align_to(&mut f, 4);
+        let off_attr = f.len() as u64;
+        f.extend_from_slice(&arm_attr);
+        push_sec(
+            &mut sh,
+            n_arm_attr,
+            0x7000_0003,
+            0,
+            off_attr,
+            arm_attr.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
     }
 
-    // ELF header
+    align_to(&mut f, if is32 { 4 } else { 8 });
+    let sh_off = f.len() as u64;
+    for e in sh.iter() {
+        if is32 {
+            f.extend_from_slice(&(e[0] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[1] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[2] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[3] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[4] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[5] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[6] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[7] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[8] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[9] as u32).to_le_bytes());
+        } else {
+            f.extend_from_slice(&(e[0] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[1] as u32).to_le_bytes());
+            f.extend_from_slice(&e[2].to_le_bytes());
+            f.extend_from_slice(&e[3].to_le_bytes());
+            f.extend_from_slice(&e[4].to_le_bytes());
+            f.extend_from_slice(&e[5].to_le_bytes());
+            f.extend_from_slice(&(e[6] as u32).to_le_bytes());
+            f.extend_from_slice(&(e[7] as u32).to_le_bytes());
+            f.extend_from_slice(&e[8].to_le_bytes());
+            f.extend_from_slice(&e[9].to_le_bytes());
+        }
+    }
+
     f[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
-    f[4] = 2;
+    f[4] = if is32 { 1 } else { 2 };
     f[5] = 1;
     f[6] = 1;
-    f[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
-    f[18..20].copy_from_slice(&0x3Eu16.to_le_bytes());
-    f[20..24].copy_from_slice(&1u32.to_le_bytes());
-    f[40..48].copy_from_slice(&sh_off.to_le_bytes()); // e_shoff
-    f[48..52].copy_from_slice(&0u32.to_le_bytes()); // e_flags
-    f[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    f[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    f[60..62].copy_from_slice(&(sh.len() as u16).to_le_bytes()); // e_shnum
-    f[62..64].copy_from_slice(&7u16.to_le_bytes()); // e_shstrndx
+    if is32 {
+        f[16..18].copy_from_slice(&1u16.to_le_bytes());
+        f[18..20].copy_from_slice(&emachine.to_le_bytes());
+        f[20..24].copy_from_slice(&1u32.to_le_bytes());
+        f[32..36].copy_from_slice(&(sh_off as u32).to_le_bytes());
+        f[36..40].copy_from_slice(&eflags.to_le_bytes());
+        f[40..42].copy_from_slice(&52u16.to_le_bytes());
+        f[46..48].copy_from_slice(&40u16.to_le_bytes());
+        f[48..50].copy_from_slice(&(sh.len() as u16).to_le_bytes());
+        f[50..52].copy_from_slice(&7u16.to_le_bytes());
+    } else {
+        f[16..18].copy_from_slice(&1u16.to_le_bytes());
+        f[18..20].copy_from_slice(&emachine.to_le_bytes());
+        f[20..24].copy_from_slice(&1u32.to_le_bytes());
+        f[40..48].copy_from_slice(&sh_off.to_le_bytes());
+        f[48..52].copy_from_slice(&eflags.to_le_bytes());
+        f[52..54].copy_from_slice(&64u16.to_le_bytes());
+        f[58..60].copy_from_slice(&64u16.to_le_bytes());
+        f[60..62].copy_from_slice(&(sh.len() as u16).to_le_bytes());
+        f[62..64].copy_from_slice(&7u16.to_le_bytes());
+    }
 
     std::fs::write(out, &f).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
+    let _ = rel_entries;
     Ok(())
 }
 
@@ -2171,20 +2351,32 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// COFF relocatable object writer, x86-64 only: it lets `-c` work on a Windows
-/// host and for the Windows target without spawning an external assembler.
+/// COFF relocatable object for the x86-64 Windows target.
 pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
+    write_rel_coff_for(obj, false, out)
+}
+
+/// COFF relocatable object for the 32-bit Windows target.  Every symbol gets
+/// the C decoration (a leading underscore) the i386 ABI expects.
+pub fn write_rel_coff32(obj: &Object, out: &str) -> Result<(), String> {
+    write_rel_coff_for(obj, true, out)
+}
+
+fn write_rel_coff_for(obj: &Object, is32: bool, out: &str) -> Result<(), String> {
     if !obj.tdata.is_empty() || !obj.tbss.is_empty() {
         return Err("thread-local storage is not supported in COFF objects".to_string());
     }
-    const MACHINE_AMD64: u16 = 0x8664;
-    const CH_TEXT: u32 = 0x6050_0020;
-    const CH_RDATA: u32 = 0x4050_0040;
-    const CH_DATA: u32 = 0xc050_0040;
-    const CH_BSS: u32 = 0xc050_0080;
-    const REL32: u16 = 0x0004;
-    const ADDR64: u16 = 0x0001;
-    const ADDR32: u16 = 0x0002;
+    let machine: u16 = if is32 { 0x014c } else { 0x8664 };
+    let (ch_text, ch_rdata, ch_data, ch_bss): (u32, u32, u32, u32) = if is32 {
+        (0x6000_0020, 0x4000_0040, 0xc000_0040, 0xc000_0080)
+    } else {
+        (0x6050_0020, 0x4050_0040, 0xc050_0040, 0xc050_0080)
+    };
+    let (rel32, addr64, addr32): (u16, u16, u16) = if is32 {
+        (0x0014, 0x0000, 0x0006)
+    } else {
+        (0x0004, 0x0001, 0x0002)
+    };
 
     fn coff_name8(name: &str, strtab: &mut Vec<u8>) -> [u8; 8] {
         let mut n = [0u8; 8];
@@ -2208,10 +2400,10 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
     }
 
     let all: [(u8, &'static str, u32, Vec<u8>, u32); 4] = [
-        (SEC_TEXT, ".text", CH_TEXT, obj.text.clone(), 0),
-        (SEC_RODATA, ".rdata", CH_RDATA, obj.rodata.clone(), 0),
-        (SEC_DATA, ".data", CH_DATA, obj.data.clone(), 0),
-        (SEC_BSS, ".bss", CH_BSS, Vec::new(), obj.bss.len() as u32),
+        (SEC_TEXT, ".text", ch_text, obj.text.clone(), 0),
+        (SEC_RODATA, ".rdata", ch_rdata, obj.rodata.clone(), 0),
+        (SEC_DATA, ".data", ch_data, obj.data.clone(), 0),
+        (SEC_BSS, ".bss", ch_bss, Vec::new(), obj.bss.len() as u32),
     ];
     let mut plan: Vec<(u8, &'static str, u32, Vec<u8>, u32)> = Vec::new();
     for (sec, name, ch, body, size) in all.into_iter() {
@@ -2272,12 +2464,20 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
     undef.sort();
     undef.dedup();
 
+    let decorate = |name: &str| -> String {
+        if is32 && !name.starts_with('.') {
+            format!("_{}", name)
+        } else {
+            name.to_string()
+        }
+    };
+
     for (name, sec, off) in locals.iter().chain(globals.iter()) {
         let class = if obj.globals.contains(*name) { 2 } else { 3 };
         let ty = if *sec == SEC_TEXT { 0x20u16 } else { 0 };
         let at = entries.len() as u32;
         let mut e = [0u8; 18];
-        e[..8].copy_from_slice(&coff_name8(name, &mut strtab));
+        e[..8].copy_from_slice(&coff_name8(&decorate(name), &mut strtab));
         e[8..12].copy_from_slice(&(*off as u32).to_le_bytes());
         e[12..14].copy_from_slice(&shnum(&plan, *sec).to_le_bytes());
         e[14..16].copy_from_slice(&ty.to_le_bytes());
@@ -2288,7 +2488,7 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
     for name in undef.iter() {
         let at = entries.len() as u32;
         let mut e = [0u8; 18];
-        e[..8].copy_from_slice(&coff_name8(name, &mut strtab));
+        e[..8].copy_from_slice(&coff_name8(&decorate(name), &mut strtab));
         e[16] = 2;
         entries.push(e);
         idx.insert((*name).clone(), at);
@@ -2300,9 +2500,17 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
             None => return Err(format!("internal: missing symbol '{}'", f.sym)),
         };
         let ty = match f.kind {
-            FixKind::Pc32 | FixKind::Plt32 => REL32,
-            FixKind::Abs64 => ADDR64,
-            FixKind::Abs32 => ADDR32,
+            FixKind::Pc32 | FixKind::Plt32 => rel32,
+            FixKind::Abs64 => {
+                if is32 {
+                    return Err(format!(
+                        "64-bit relocation for '{}' cannot go into a 32-bit COFF object",
+                        f.sym
+                    ));
+                }
+                addr64
+            }
+            FixKind::Abs32 => addr32,
             _ => {
                 return Err(format!(
                     "relocation for '{}' is not supported in a COFF object",
@@ -2318,7 +2526,7 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
         // of the four-byte field, which is exactly how the fixup addend is defined
         let buf: &mut Vec<u8> = &mut plan[slot].3;
         let o = f.off as usize;
-        if ty == ADDR64 {
+        if ty == addr64 && !is32 {
             if o + 8 > buf.len() {
                 return Err("reloc out of range".to_string());
             }
@@ -2333,9 +2541,7 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
             }
             buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
-        if f.kind != FixKind::TpOff32 {
-            relocs[slot].push((f.off as u32, si, ty));
-        }
+        relocs[slot].push((f.off as u32, si, ty));
     }
 
     let pad4 = |f: &mut Vec<u8>| {
@@ -2379,7 +2585,7 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
     file.extend_from_slice(&strtab_len.to_le_bytes());
     file.extend_from_slice(&strtab);
 
-    file[0..2].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+    file[0..2].copy_from_slice(&machine.to_le_bytes());
     file[2..4].copy_from_slice(&(plan.len() as u16).to_le_bytes());
     file[4..8].copy_from_slice(&0u32.to_le_bytes());
     file[8..12].copy_from_slice(&ptr_sym.to_le_bytes());
@@ -2407,4 +2613,277 @@ pub fn write_rel_coff(obj: &Object, out: &str) -> Result<(), String> {
 
     std::fs::write(out, &file).map_err(|e| format!("cannot write '{}': {}", out, crate::io_text(&e)))?;
     Ok(())
+}
+
+/// Read a relocatable ELF object back into the in-memory form the linker uses,
+/// so `rcc a.o` works without an external linker.  The machine checker returns
+/// the target the object was built for.
+pub fn read_rel_elf(path: &str) -> Result<(Object, crate::codegen::Abi), String> {
+    use crate::codegen::Abi;
+    let data = std::fs::read(path).map_err(|e| format!("cannot read '{}': {}", path, crate::io_text(&e)))?;
+    if data.len() < 52 || &data[0..4] != b"\x7fELF" {
+        return Err(format!("'{}' is not an ELF object", path));
+    }
+    let is32 = data[4] == 1;
+    if data[5] != 1 {
+        return Err(format!("'{}' is not a little-endian object", path));
+    }
+    let rd16 = |o: usize| -> u16 { u16::from_le_bytes([data[o], data[o + 1]]) };
+    let rd32 = |o: usize| -> u32 {
+        u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
+    };
+    let rd64 = |o: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&data[o..o + 8]);
+        u64::from_le_bytes(b)
+    };
+    let etype = rd16(16);
+    if etype != 1 {
+        return Err(format!("'{}' is not a relocatable object", path));
+    }
+    let emachine = rd16(18);
+    let abi = match (emachine, is32) {
+        (62, false) => Abi::SysV,
+        (183, false) => Abi::A64,
+        (3, true) => Abi::I386,
+        (40, true) => Abi::Arm7,
+        _ => return Err(format!("'{}' has an unsupported machine type", path)),
+    };
+    let (shoff, shentsize, shnum, shstrndx) = if is32 {
+        (rd32(32) as usize, rd16(46) as usize, rd16(48) as usize, rd16(50) as usize)
+    } else {
+        (rd64(40) as usize, rd16(58) as usize, rd16(60) as usize, rd16(62) as usize)
+    };
+    if shnum == 0 || shoff == 0 {
+        return Err(format!("'{}' has no section table", path));
+    }
+
+    struct Sh {
+        name: String,
+        ty: u32,
+        off: usize,
+        size: usize,
+        link: usize,
+        info: usize,
+        align: u64,
+        entsize: usize,
+    }
+    let mut shdrs: Vec<Sh> = Vec::new();
+    for i in 0..shnum {
+        let b = shoff + i * shentsize;
+        let (name_off, ty, off, size, link, info, align, entsize) = if is32 {
+            (
+                rd32(b) as usize,
+                rd32(b + 4),
+                rd32(b + 16) as usize,
+                rd32(b + 20) as usize,
+                rd32(b + 24) as usize,
+                rd32(b + 28) as usize,
+                rd32(b + 32) as u64,
+                rd32(b + 36) as usize,
+            )
+        } else {
+            (
+                rd32(b) as usize,
+                rd32(b + 4),
+                rd64(b + 24) as usize,
+                rd64(b + 32) as usize,
+                rd32(b + 40) as usize,
+                rd32(b + 44) as usize,
+                rd64(b + 48),
+                rd64(b + 56) as usize,
+            )
+        };
+        shdrs.push(Sh { name: String::new(), ty, off, size, link, info, align, entsize });
+        let _ = name_off;
+    }
+    // section names come from the section name table
+    let names_off = shdrs[shstrndx].off;
+    let names_size = shdrs[shstrndx].size;
+    let cstr = |base: usize, off: usize| -> String {
+        let mut s = Vec::new();
+        let mut i = base + off;
+        while i < base + names_size && i < data.len() && data[i] != 0 {
+            s.push(data[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&s).to_string()
+    };
+    for i in 0..shnum {
+        let b = shoff + i * shentsize;
+        let no = rd32(b) as usize;
+        shdrs[i].name = cstr(names_off, no);
+    }
+
+    let find = |n: &str| -> Option<usize> {
+        shdrs.iter().position(|s| s.name == n && s.ty != 8)
+    };
+    let find_bss = || -> Option<usize> {
+        shdrs.iter().position(|s| s.name == ".bss")
+    };
+    let sec_bytes = |i: usize| -> Vec<u8> {
+        if i >= data.len() {
+            return Vec::new();
+        }
+        data[shdrs[i].off..(shdrs[i].off + shdrs[i].size).min(data.len())].to_vec()
+    };
+
+    let mut obj = Object::default();
+    let mut sec_of_shndx: BTreeMap<usize, u8> = BTreeMap::new();
+    if let Some(i) = find(".text") {
+        obj.text = sec_bytes(i);
+        sec_of_shndx.insert(i, SEC_TEXT);
+    }
+    if let Some(i) = find(".rodata") {
+        obj.rodata = sec_bytes(i);
+        sec_of_shndx.insert(i, SEC_RODATA);
+    }
+    if let Some(i) = find(".data") {
+        obj.data = sec_bytes(i);
+        sec_of_shndx.insert(i, SEC_DATA);
+    }
+    if let Some(i) = find_bss() {
+        obj.bss = vec![0u8; shdrs[i].size];
+        sec_of_shndx.insert(i, SEC_BSS);
+    }
+    if let Some(i) = find(".tdata") {
+        obj.tdata = sec_bytes(i);
+        obj.tdata_align = shdrs[i].align;
+        sec_of_shndx.insert(i, SEC_TDATA);
+    }
+    if let Some(i) = find(".tbss") {
+        obj.tbss = vec![0u8; shdrs[i].size];
+        obj.tbss_align = shdrs[i].align;
+        sec_of_shndx.insert(i, SEC_TBSS);
+    }
+
+    // symbols
+    let symtab = find(".symtab").ok_or_else(|| format!("'{}' has no symbol table", path))?;
+    let strtab = shdrs[symtab].link;
+    let str_off = shdrs[strtab].off;
+    let str_size = shdrs[strtab].size;
+    let str_at = |o: usize| -> String {
+        let mut s = Vec::new();
+        let mut i = str_off + o;
+        while i < str_off + str_size && i < data.len() && data[i] != 0 {
+            s.push(data[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&s).to_string()
+    };
+    let sym_entsize = if is32 { 16 } else { 24 };
+    let count = shdrs[symtab].size / sym_entsize;
+    let mut sym_names: Vec<String> = Vec::new();
+    for i in 0..count {
+        let b = shdrs[symtab].off + i * sym_entsize;
+        let (name_off, value, info, shndx) = if is32 {
+            (rd32(b) as usize, rd32(b + 4) as u64, data[b + 12], rd16(b + 14) as usize)
+        } else {
+            (rd32(b) as usize, rd64(b + 8), data[b + 4], rd16(b + 6) as usize)
+        };
+        let name = str_at(name_off);
+        sym_names.push(name.clone());
+        let bind = info >> 4;
+        let stype = info & 0xf;
+        if shndx == 0 || stype == 3 || stype == 4 || name.is_empty() {
+            // undefined, section symbol or file symbol: not a label
+            continue;
+        }
+        if let Some(sec) = sec_of_shndx.get(&shndx) {
+            obj.labels.insert(name.clone(), (*sec, value));
+            if bind == 1 || bind == 2 {
+                obj.globals.insert(name);
+            }
+        }
+    }
+
+    // relocations
+    let kind_of = |ty: u32| -> Option<FixKind> {
+        match (abi, ty) {
+            (Abi::SysV, 1) => Some(FixKind::Abs64),
+            (Abi::SysV, 2) => Some(FixKind::Pc32),
+            (Abi::SysV, 4) => Some(FixKind::Plt32),
+            (Abi::SysV, 10) => Some(FixKind::Abs32),
+            (Abi::SysV, 23) => Some(FixKind::TpOff32),
+            (Abi::A64, 257) => Some(FixKind::Abs64),
+            (Abi::A64, 275) => Some(FixKind::A64AdrpHi21),
+            (Abi::A64, 277) => Some(FixKind::A64AddLo12),
+            (Abi::A64, 283) => Some(FixKind::A64Call26),
+            (Abi::I386, 1) => Some(FixKind::Abs32),
+            (Abi::I386, 2) => Some(FixKind::Pc32),
+            (Abi::Arm7, 2) => Some(FixKind::Abs32),
+            (Abi::Arm7, 28) => Some(FixKind::ArmCall24),
+            (Abi::Arm7, 43) => Some(FixKind::ArmAddr16),
+            _ => None,
+        }
+    };
+    for (i, s) in shdrs.iter().enumerate() {
+        if s.ty != 4 && s.ty != 9 {
+            continue;
+        }
+        let target = match sec_of_shndx.get(&s.info) {
+            Some(v) => *v,
+            None => continue,
+        };
+        let rela = s.ty == 4;
+        let esz = if rela { if is32 { 12 } else { 24 } } else { 8 };
+        let n = s.size / esz;
+        for k in 0..n {
+            let b = s.off + k * esz;
+            let (off, sym, ty, addend) = if rela {
+                if is32 {
+                    (rd32(b) as u64, rd32(b + 4) >> 8, rd32(b + 4) & 0xff, rd32(b + 8) as i32 as i64)
+                } else {
+                    let info = rd64(b + 8);
+                    (rd64(b) , (info >> 32) as u32, (info & 0xffff_ffff) as u32, rd64(b + 16) as i64)
+                }
+            } else {
+                let info = rd32(b + 4);
+                // a REL entry keeps its addend in the relocated field itself
+                let field = shdrs[s.info].off + rd32(b) as usize;
+                let a = if field + 4 <= data.len() {
+                    rd32(field) as i32 as i64
+                } else {
+                    0
+                };
+                (rd32(b) as u64, info >> 8, info & 0xff, a)
+            };
+            let name = match sym_names.get(sym as usize) {
+                Some(n) if !n.is_empty() => n.clone(),
+                _ => continue,
+            };
+            if abi == Abi::Arm7 && ty == 44 {
+                continue;
+            }
+            let kind = match kind_of(ty) {
+                Some(k) => k,
+                None => return Err(format!("relocation type {} in '{}' is not supported", ty, path)),
+            };
+            // the in-memory addend is relative to the field start, the ELF one to
+            // the end of the field for PC-relative kinds; ARM keeps its addend in
+            // the instruction bits, so those fields are never touched
+            let addend = match kind {
+                FixKind::ArmCall24 | FixKind::ArmAddr16 => 0,
+                FixKind::Pc32 | FixKind::Plt32 if !rela => addend + 4,
+                FixKind::Pc32 | FixKind::Plt32 => addend + 4,
+                _ => addend,
+            };
+            if std::env::var_os("RCC_OBJDBG").is_some() {
+                eprintln!(
+                    "objdbg {} sec={} off={:#x} vor={} type={} addend={} raw={} rela={}",
+                    path, target, off, name, ty, addend, addend, rela
+                );
+            }
+            obj.fixups.push(Fixup { sec: target, off, sym: name, kind, addend });
+            let _ = i;
+        }
+    }
+
+    Ok((obj, abi))
+}
+
+/// Which target a relocatable ELF object was built for.
+pub fn object_abi(path: &str) -> Result<crate::codegen::Abi, String> {
+    let (_, abi) = read_rel_elf(path)?;
+    Ok(abi)
 }

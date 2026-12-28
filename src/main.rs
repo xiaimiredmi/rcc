@@ -648,6 +648,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let mut o = Opts::default();
     let mut i = 0usize;
+    let mut target_given = false;
     while i < args.len() {
         let a = args[i].clone();
         if a == "-o" {
@@ -731,10 +732,12 @@ fn run(args: &[String]) -> Result<(), String> {
         } else if a.starts_with("--target=") || a.starts_with("-target=") {
             let t = a.splitn(2, '=').nth(1).unwrap_or("");
             o.abi = pick_abi(t);
+            target_given = true;
         } else if a == "--target" || a == "-target" {
             i += 1;
             let t = args.get(i).cloned().unwrap_or_default();
             o.abi = pick_abi(&t);
+            target_given = true;
         } else if a == "-O" {
             o.opt = 1;
         } else if a.starts_with("-O") {
@@ -809,6 +812,20 @@ fn run(args: &[String]) -> Result<(), String> {
 
     if o.inputs.is_empty() {
         return Err("no input files".to_string());
+    }
+
+    // Linking objects alone: adopt the target the first object was built for,
+    // so `rcc a.o` needs no --target
+    if !target_given && o.emit == Emit::Link {
+        let first_obj = o
+            .inputs
+            .iter()
+            .find(|p| p.to_ascii_lowercase().ends_with(".o"));
+        if let Some(p) = first_obj {
+            if o.inputs.len() == 1 || o.inputs.iter().all(|x| x.to_ascii_lowercase().ends_with(".o")) {
+                o.abi = link::object_abi(p)?;
+            }
+        }
     }
 
     let mut include_dirs = o.include_dirs.clone();
@@ -950,6 +967,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 let obj = Codegen386::new()
                     .gen_program(&program)
                     .map_err(|e| format!("{}: {}", input, e))?;
+                if o.emit == Emit::Object {
+                    let dest = o.output.clone().unwrap_or_else(|| replace_ext(input, "o"));
+                    if o.abi == Abi::Win32 {
+                        link::write_rel_coff32(&obj, &dest)?;
+                    } else {
+                        link::write_rel_elf_machine(&obj, o.abi, &dest)?;
+                    }
+                    if o.verbose {
+                        eprintln!("rcc: wrote {} (builtin object)", dest);
+                    }
+                    continue;
+                }
                 int_objs.push(obj);
                 continue;
             }
@@ -961,6 +990,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 let obj = CodegenArm::new()
                     .gen_program(&program)
                     .map_err(|e| format!("{}: {}", input, e))?;
+                if o.emit == Emit::Object {
+                    let dest = o.output.clone().unwrap_or_else(|| replace_ext(input, "o"));
+                    link::write_rel_elf_machine(&obj, o.abi, &dest)?;
+                    if o.verbose {
+                        eprintln!("rcc: wrote {} (builtin object)", dest);
+                    }
+                    continue;
+                }
                 int_objs.push(obj);
                 continue;
             }
@@ -972,6 +1009,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 let obj = CodegenA64::new()
                     .gen_program(&program)
                     .map_err(|e| format!("{}: {}", input, e))?;
+                if o.emit == Emit::Object {
+                    let dest = o.output.clone().unwrap_or_else(|| replace_ext(input, "o"));
+                    link::write_rel_elf_machine(&obj, o.abi, &dest)?;
+                    if o.verbose {
+                        eprintln!("rcc: wrote {} (builtin object)", dest);
+                    }
+                    continue;
+                }
                 int_objs.push(obj);
                 continue;
             }
@@ -1012,8 +1057,11 @@ fn run(args: &[String]) -> Result<(), String> {
             }
 
             // Built-in assembler plus the built-in object writers: -c needs no
-            // external assembler on either x86-64 target
-            if o.internal && o.emit == Emit::Object && o.abi == Abi::SysV {
+            // external assembler on any target that has an object format
+            if o.internal
+                && o.emit == Emit::Object
+                && matches!(o.abi, Abi::SysV | Abi::A64 | Abi::I386 | Abi::Arm7)
+            {
                 let mut obj =
                     assembler::assemble(&asm).map_err(|e| format!("{}: {}", input, e))?;
                 // <stdatomic.h> operations are calls into the runtime, so when an
@@ -1032,7 +1080,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     .output
                     .clone()
                     .unwrap_or_else(|| replace_ext(input, "o"));
-                link::write_rel_elf(&obj, &dest)?;
+                link::write_rel_elf_machine(&obj, o.abi, &dest)?;
                 if o.verbose {
                     eprintln!("rcc: wrote {} (builtin ET_REL)", dest);
                 }
@@ -1085,6 +1133,38 @@ fn run(args: &[String]) -> Result<(), String> {
                 objects.push(obj);
             }
         } else if is_object {
+            if o.internal {
+                if lower.ends_with(".a") {
+                    return Err(format!(
+                        "{}: the builtin linker reads single .o objects, not archives",
+                        input
+                    ));
+                }
+                if lower.ends_with(".obj") {
+                    return Err(format!(
+                        "{}: the builtin linker reads ELF objects; link this COFF object with a Microsoft linker",
+                        input
+                    ));
+                }
+                if o.emit == Emit::Object {
+                    return Err(format!(
+                        "{}: -c needs a source file, not an object",
+                        input
+                    ));
+                }
+                let (obj, abi) =
+                    link::read_rel_elf(input).map_err(|e| format!("{}: {}", input, e))?;
+                if abi != o.abi {
+                    return Err(format!(
+                        "{}: object was built for {}, but the target is {}",
+                        input,
+                        abi_name(abi),
+                        abi_name(o.abi)
+                    ));
+                }
+                int_objs.push(obj);
+                continue;
+            }
             objects.push(input.clone());
         } else if is_asm {
             if o.internal && o.emit == Emit::Link {
@@ -1135,6 +1215,12 @@ fn run(args: &[String]) -> Result<(), String> {
     if o.internal {
         if int_objs.is_empty() {
             return Err("nothing to link (internal linker)".to_string());
+        }
+        // the type sizes of the runtime have to follow the target even when the
+        // inputs are prebuilt objects and no translation unit was parsed
+        match o.abi {
+            Abi::I386 | Abi::Win32 | Abi::Arm7 => set_ptr_size(4),
+            _ => set_ptr_size(8),
         }
         // Default on the Linux SysV target: a dynamically linked executable that
         // imports the C library instead of carrying a copy. -static, -nostdlib and
