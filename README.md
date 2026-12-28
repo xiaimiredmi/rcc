@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.8
+ rcc 1.4.9
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.8-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.9-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.8
+rcc --where                             # /usr/lib/rcc/1.4.9
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.8/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.8/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.8/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.8\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.8\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.9/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.9/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.9/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.9\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.9\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -184,7 +184,7 @@ on 32-bit backends no longer silently truncates; it raises an explicit E0400
 block. Selection final12: 19 REAL_PASS / 1 ASM_SWALLOW / 20 FAIL (47.5%);
 dual-kernel r10: 3.16.56 and 3.2.78 each 13/13, zero regression against r9.
 
-1.4.8 makes threads real on x86-64 System V. `_Thread_local` and `__thread`
+1.4.9 makes threads real on x86-64 System V. `_Thread_local` and `__thread`
 were silently treated as ordinary globals; the assembler now knows the
 `.tdata`/`.tbss` sections and the `%fs:` operand form, `@tpoff` becomes a
 dedicated relocation, and the linker writes a `PT_TLS` segment in both the

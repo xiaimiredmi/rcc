@@ -1,6 +1,6 @@
 # rcc -- v2 requirements and delivery contract
 
-Status: **1.4.8 delivered.** The Windows PE import-table defect that blocked
+Status: **1.4.9 delivered.** The Windows PE import-table defect that blocked
 the 1.1.0 probe is fixed, and the probe (p1/p2/p3) passes on the customer's machine.
 Shipped in 1.3.0: x87 floating point on i386, structures passed and returned by
 value on every backend, persistent `static` locals, variable length arrays, the

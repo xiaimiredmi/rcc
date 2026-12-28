@@ -4,7 +4,7 @@ rcc in Termux (Android) - quick guide
 1. Install
      tar xzf rcc-termux.tar.gz && cd rcc-termux
      sh install-termux.sh
-   binary : $PREFIX/lib/rcc/1.4.8/rcc
+   binary : $PREFIX/lib/rcc/1.4.9/rcc
    entry  : $PREFIX/bin/rcc
 
    The archive carries four static binaries and the installer picks one:
@@ -31,4 +31,4 @@ rcc in Termux (Android) - quick guide
      there is no separate ARM32 cross target.
 
 5. Uninstall
-     rm -rf $PREFIX/lib/rcc/1.4.8 $PREFIX/bin/rcc
+     rm -rf $PREFIX/lib/rcc/1.4.9 $PREFIX/bin/rcc

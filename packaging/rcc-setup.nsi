@@ -7,13 +7,13 @@ Unicode true
 !include "StrFunc.nsh"
 
 !define APPNAME "rcc"
-!define APPVERSION "1.4.8"
+!define APPVERSION "1.4.9"
 !define PUBLISHER "rcc"
 
 ${StrStr}
 
 Name "rcc ${APPVERSION}"
-OutFile "rcc-1.4.8-windows-x64-setup.exe"
+OutFile "rcc-1.4.9-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\rcc\${APPVERSION}"
 InstallDirRegKey HKCU "Software\${APPNAME}" "InstallDir"
 RequestExecutionLevel user
