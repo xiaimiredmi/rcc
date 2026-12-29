@@ -199,6 +199,7 @@ pub struct Function {
     pub body: Stmt,
     pub is_static: bool,
     pub is_inline: bool,
+    pub variadic: bool,
     /// Source line of the opening `{` of the function body (1-based), used by
     /// `-g` to emit `.loc` directives. 0 = unknown.
     pub line: usize,

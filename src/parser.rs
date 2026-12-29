@@ -1757,12 +1757,16 @@ impl Parser {
         let mut li = sret;
         for (i, ty) in f.params.iter().enumerate() {
             // Floating-point parameters use xmm/d registers, numbered independently from the integer registers; 128-bit takes two slots.
+            let home = self.abi == Abi::Win64 && f.variadic && !ty.is_byref();
             let off = match plocs[li] {
                 // A structure always owns a frame slot: the incoming value is
                 // a pointer and the callee needs somewhere to keep its copy
                 _ if ty.is_byref() => self.new_local(ty),
-                ArgLoc::Gp(_) | ArgLoc::Fp(_) => self.new_local(ty),
                 ArgLoc::Stack(k) => self.abi.stack_arg_off_k(k),
+                // A variadic function keeps its named parameters where the
+                // caller put them, so that `__va_start` can walk the slots.
+                _ if home => 32 + 8 * li as i64,
+                ArgLoc::Gp(_) | ArgLoc::Fp(_) => self.new_local(ty),
             };
             let nm = f.names.get(i).cloned().unwrap_or_default();
             if !nm.is_empty() {
@@ -1803,6 +1807,7 @@ impl Parser {
             body,
             is_static,
             is_inline,
+            variadic: f.variadic,
             line: body_line,
         });
         Ok(())

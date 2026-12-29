@@ -570,6 +570,16 @@ impl Codegen {
         self.ld_max = 0;
         self.w("  sub $__RCC_FRAME__, %rsp");
 
+        // Win64 variadic entry: the caller passes the arguments in registers and
+        // the callee owns the home slots. Spill all four integer registers so
+        // that the unnamed arguments sit right after the named ones and
+        // `__va_start` can walk memory.
+        if self.abi == Abi::Win64 && f.variadic {
+            for (i, r) in ["%rcx", "%rdx", "%r8", "%r9"].iter().enumerate() {
+                self.emit(format_args!("  mov {}, {}(%rbp)", r, 32 + 8 * i));
+            }
+        }
+
         // Move register arguments to the stack: integers use GP registers, floats use xmm, each with its own index sequence.
         let sret = f.ret.is_byref() as usize;
         let mut ptypes: Vec<Ty> = Vec::new();
