@@ -190,7 +190,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) 
     }
 }
 
-const VERSION: &str = "1.4.10";
+const VERSION: &str = "1.4.11";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -246,9 +246,10 @@ fn usage() {
          -Wl,<arg>          pass <arg> to the linker\n  \
          -T <script>        linker script (bare metal)\n  \
          -l<lib> / -L<dir>  libraries and library paths\n  \
-         -v                 show the commands being run\n  \
+         -v, --version      print version and build id\n  \
+         --verbose          show the commands being run\n  \
          --where            print the installed root directory\n  \
-         --version          print version and build id\n\n         an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
+         -dumpversion       print the bare version number\n\n         an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
          -S output is rewritten per target: Linux ELF, Windows COFF.",
         version_line()
     );
@@ -862,13 +863,13 @@ fn run(args: &[String]) -> Result<(), String> {
             };
         } else if a == "-g" || a == "-g0" || a == "-g1" || a == "-g2" || a == "-g3" || a == "-ggdb" {
             o.debug = true;
-        } else if a == "-v" || a == "--verbose" {
+        } else if a == "--verbose" {
             o.verbose = true;
         } else if a == "--use-cc" || a == "--external" || a == "-fexternal" {
             o.internal = false;
         } else if a == "--internal" {
             o.internal = true;
-        } else if a == "--version" || a == "-version" {
+        } else if a == "-v" || a == "--version" || a == "-version" {
             println!("{}", version_line());
             return Ok(());
         } else if a == "--where" {

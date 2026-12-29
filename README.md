@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.10
+ rcc 1.4.11
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.10-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.11-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.10
+rcc --where                             # /usr/lib/rcc/1.4.11
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.10/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.10/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.10/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.10\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.10\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.11/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.11/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.11/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.11\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.11\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -243,7 +243,7 @@ pointer size from the target before it builds the runtime, and the variadic
 output of an AArch64/ARMv7/i386 object matches the same source compiled
 directly.
 
-1.4.10 closes the two gaps that surfaced while using rcc on a real Windows box.
+1.4.10 closed the two gaps that surfaced while using rcc on a real Windows box.
 First, `unlink` and `_unlink` are real runtime entry points on every backend
 (`DeleteFileA` on the Windows targets, the `unlink` syscall on POSIX), with
 `<unistd.h>` and `<io.h>` supplying the declarations, so a source file that
@@ -259,6 +259,18 @@ undeclared standard function names the header that declares it. `--color=always`
 now paints the location and gutter bold cyan, the level and caret bold red and a
 suggested replacement bold green; `--fix-json` publishes the new `column` field
 and t51 checks the palette.
+
+1.4.11 makes two things behave the way a gcc user expects. `-v` is now the
+version switch, printing the same line as `--version` and exiting 0, so
+`rcc -v` answers the question people actually ask with it; the verbose switch
+moved to `--verbose`. And the Windows installers claim PATH instead of
+appending to it: the NSIS setup now runs `rcc-path.ps1` like `install.bat`
+already did, which drops every stale entry whose directory still holds an
+`rcc.exe` or matches `\rcc\<version>`, puts the directory being installed
+first, removes machine-wide leftovers when the shell is elevated, and deletes
+the version folders of older installs. Upgrading therefore can no longer leave
+`where rcc` pointing at an abandoned 1.4.4. Regression case t110 checks that
+`-v` and `--version` agree, including with an input file on the command line.
 
 ## Kernel compatibility (3.x)
 
@@ -650,13 +662,13 @@ These are known and tracked:
 ## Tests
 
 ```
-python3 tests/run_tests.py                             # x86-64 host, 114/114, 0 skipped
+python3 tests/run_tests.py                             # x86-64 host, 115/115, 0 skipped
 RCC_TARGET=i386 RCC_RUNNER=qemu-i386-static \
-  python3 tests/run_tests.py                           # 92/92, 22 skipped (ILP32 + t46/t50/t54/t55)
+  python3 tests/run_tests.py                           # 93/93, 22 skipped (ILP32 + t46/t50/t54/t55)
 RCC_TARGET=aarch64 RCC_RUNNER=qemu-aarch64-static \
-  python3 tests/run_tests.py                           # 100/100, 14 skipped (thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 101/101, 14 skipped (thread, atomic and long double cases)
 RCC_TARGET=armv7 RCC_RUNNER=qemu-arm-static \
-  python3 tests/run_tests.py                           # 91/91, 23 skipped (ILP32 + thread, atomic and long double cases)
+  python3 tests/run_tests.py                           # 92/92, 23 skipped (ILP32 + thread, atomic and long double cases)
 RCC_TARGET=windows WINE_BIN=wine64 \
   python3 tests/run_tests.py                           # PE32+ under wine (last run before t107: 49/49, t46/t50/t54 skipped)
 RCC_TARGET=win32 WINE_BIN=wine \

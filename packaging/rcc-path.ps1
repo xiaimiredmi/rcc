@@ -8,7 +8,8 @@
 #
 # What it does, in order:
 #   1. reads PATH straight from the registry, so %VARS% stay unexpanded
-#   2. drops every entry that ends in \rcc\<version>  (user scope)
+#   2. drops every entry that ends in \rcc\<version>, and every entry whose
+#      directory holds an rcc.exe, except the one being installed
 #   3. puts the install directory being used first
 #   4. drops machine-wide leftovers when the shell is elevated, else warns
 #   5. deletes version folders older than the one being kept
@@ -39,6 +40,21 @@ function Normalize([string]$p) {
 
 function IsVersionDir([string]$p) {
     return (Normalize $p) -match $VersionDirPattern
+}
+
+# An entry is stale when it looks like \rcc\<version> or when the directory
+# itself still holds an rcc.exe. The second test catches unpacked copies such as
+# D:\rcc, C:\rcc or %LOCALAPPDATA%\rcc, which carry no version number in the
+# path yet would still answer "where rcc" before the new install.
+function IsStale([string]$p) {
+    $n = Normalize $p
+    if (-not $n) { return $false }
+    if ($n -match $VersionDirPattern) { return $true }
+    try {
+        return (Test-Path -LiteralPath (Join-Path $n 'rcc.exe') -PathType Leaf)
+    } catch {
+        return $false
+    }
 }
 
 function To-Version([string]$name) {
@@ -104,7 +120,7 @@ function Rewrite([string]$scope, [string]$keep, [bool]$prepend) {
     foreach ($e in $entries) {
         $n = Normalize $e
         if ($n -ieq $keep) { continue }
-        if (IsVersionDir $n) { $dropped += $e; continue }
+        if (IsStale $n) { $dropped += $e; continue }
         $result += $e
     }
     if ($prepend -and $keep) { $result = @($keep) + $result }
@@ -122,7 +138,7 @@ function Show-Scope([string]$scope, [string]$label) {
         Write-Host ("       {0,-8}: <unreadable>" -f $label)
         return @()
     }
-    $hits = @($entries | Where-Object { IsVersionDir $_ })
+    $hits = @($entries | Where-Object { IsStale $_ })
     foreach ($h in $hits) { Write-Host ("       {0,-8}: {1}" -f $label, $h) }
     return $hits
 }
@@ -197,7 +213,10 @@ if (-not $KeepOld) {
                 Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
                 Write-Host "[PATH] removed old install: $($d.FullName)"
             } catch {
-                Write-Host "[PATH] WARN: cannot remove $($d.FullName) (a process may hold it)"
+                Write-Host "[PATH] WARN: cannot remove $($d.FullName)"
+                Write-Host "       left over from an elevated install: its files grant only"
+                Write-Host "       read access to this account. Delete it from an elevated"
+                Write-Host "       shell, or right click the folder and choose Delete."
             }
         }
     }

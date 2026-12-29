@@ -7,13 +7,13 @@ Unicode true
 !include "StrFunc.nsh"
 
 !define APPNAME "rcc"
-!define APPVERSION "1.4.10"
+!define APPVERSION "1.4.11"
 !define PUBLISHER "rcc"
 
 ; Output name and the exe that goes in. build-setup.sh passes both so the same
 ; script yields the x64 and the win32 installer.
 !ifndef OUTFILE
-!define OUTFILE "rcc-1.4.10-windows-x64-setup.exe"
+!define OUTFILE "rcc-1.4.11-windows-x64-setup.exe"
 !endif
 !ifndef EXEFILE
 !define EXEFILE "rcc.exe"
@@ -38,8 +38,17 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Append $INSTDIR to the per-user PATH unless it is already a path entry.
+; Claim the per-user PATH: drop every entry that points at an older rcc, then
+; put $INSTDIR first. The work is done by the installed rcc-path.ps1, because
+; splitting a ';' separated registry value with NSIS string commands is not
+; possible, and an inline -Command one-liner has to fight the installer
+; compiler's own $ parsing. The old append-only code is only the fallback for a
+; missing script.
 Function AddToPath
+  IfFileExists "$INSTDIR\rcc-path.ps1" 0 fallback
+  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\rcc-path.ps1" -InstallDir "$INSTDIR"'
+  Goto done
+  fallback:
   ReadRegStr $0 HKCU "Environment" "Path"
   StrCmp $0 "" 0 check
     WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR"
@@ -70,6 +79,7 @@ Section "Install"
   File "HOWTO.txt"
   File "hello.c"
   File "rcc-unpath.ps1"
+  File "rcc-path.ps1"
 
   SetOutPath "$INSTDIR\include"
   File "include\*.h"
@@ -95,6 +105,7 @@ Section "Uninstall"
   Delete "$INSTDIR\HOWTO.txt"
   Delete "$INSTDIR\hello.c"
   Delete "$INSTDIR\rcc-unpath.ps1"
+  Delete "$INSTDIR\rcc-path.ps1"
   Delete "$INSTDIR\include\*.h"
   RMDir "$INSTDIR\include"
   Delete "$INSTDIR\examples\*.c"

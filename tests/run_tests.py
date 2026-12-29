@@ -348,6 +348,29 @@ def color_check():
     return True, ""
 
 
+def version_check():
+    """t110: -v must print the same version line as --version and exit 0.
+    gcc treats -v as the version switch, so rcc does too; the verbose switch is
+    --verbose. A trailing input file must not turn -v into a normal compile."""
+    def call(args):
+        p = subprocess.run([RCC] + EXTRA + args, capture_output=True, text=True,
+                           errors="replace", timeout=15)
+        return p.returncode, p.stdout.strip()
+
+    rc, out = call(["--version"])
+    if rc != 0 or not out.startswith("rcc "):
+        return False, f"t110: --version gave rc={rc} out={out[:120]}"
+    rc_v, out_v = call(["-v"])
+    if rc_v != 0:
+        return False, f"t110: -v exited {rc_v}"
+    if out_v != out:
+        return False, f"t110: -v differs from --version\n-v: {out_v[:200]}\n--version: {out[:200]}"
+    rc_b, out_b = call(["-v", "does_not_exist.c"])
+    if rc_b != 0 or out_b.splitlines()[:1] != out_v.splitlines()[:1]:
+        return False, f"t110: -v with an input file gave rc={rc_b} out={out_b[:120]}"
+    return True, ""
+
+
 def run_t52(src):
     """t52: struct-array scanf five-way + fopen write. Feeds a fixed stdin
     fixture and compares both stdout and the written `stud` file against gcc."""
@@ -576,6 +599,13 @@ def main():
     else:
         fail += 1
         print(f"  FAIL  t51_color\n{cmsg}\n")
+    vok, vmsg = version_check()
+    if vok:
+        ok += 1
+        print("  PASS  t110_version (-v prints the version line)")
+    else:
+        fail += 1
+        print(f"  FAIL  t110_version\n{vmsg}\n")
     for f in files:
         base = os.path.splitext(os.path.basename(f))[0]
         if base in ILP32_SKIP or base in BLOCKED:
