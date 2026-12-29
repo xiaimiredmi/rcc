@@ -200,6 +200,9 @@ pub struct Function {
     pub is_static: bool,
     pub is_inline: bool,
     pub variadic: bool,
+    /// Frame slot of the SysV variadic register-save block (0 when the
+    /// function is not variadic or the ABI does not need one)
+    pub va_slot: i64,
     /// Source line of the opening `{` of the function body (1-based), used by
     /// `-g` to emit `.loc` directives. 0 = unknown.
     pub line: usize,

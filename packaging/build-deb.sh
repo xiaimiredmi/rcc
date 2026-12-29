@@ -18,7 +18,7 @@
 #   /usr/share/man/man1/rcc.1.gz
 set -e
 
-VER=1.4.15
+VER=1.4.16
 REL=1
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/dist/deb"

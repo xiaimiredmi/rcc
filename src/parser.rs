@@ -617,9 +617,13 @@ impl Parser {
         None
     }
     fn new_local(&mut self, ty: &Ty) -> i64 {
-        let size = size_of(ty).max(1) as i64;
-        let align = align_of(ty).max(1) as i64;
-        self.stack_size = align_to(self.stack_size as usize + size as usize, align as usize) as i64;
+        let size = size_of(ty).max(1) as usize;
+        let align = align_of(ty).max(1) as usize;
+        self.new_local_bytes(size, align)
+    }
+
+    fn new_local_bytes(&mut self, size: usize, align: usize) -> i64 {
+        self.stack_size = align_to(self.stack_size as usize + size, align) as i64;
         let off = -self.stack_size;
         if self.stack_size > self.locals_max {
             self.locals_max = self.stack_size;
@@ -1777,6 +1781,18 @@ impl Parser {
         }
 
         let body_line = self.peek().line;
+        // SysV x86-64 passes unnamed arguments in registers, so a variadic
+        // function needs a register save area plus the descriptor that
+        // `va_start` copies out. Both live in one block of the frame, and the
+        // identifier `__rcc__va` only exists to give the header macro its
+        // address.
+        let va_slot = if self.abi == Abi::SysV && f.variadic {
+            let off = self.new_local_bytes(224, 16);
+            self.declare_local("__rcc__va", off, Ty::Ptr(Box::new(Ty::Char)))?;
+            off
+        } else {
+            0
+        };
         self.expect("{")?;
         let body = self.compound_after_open()?;
         self.pop_scope();
@@ -1808,6 +1824,7 @@ impl Parser {
             is_static,
             is_inline,
             variadic: f.variadic,
+            va_slot,
             line: body_line,
         });
         Ok(())

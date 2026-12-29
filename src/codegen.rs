@@ -598,6 +598,34 @@ impl Codegen {
         ptypes.extend(f.params.iter().map(|p| p.1.clone()));
         let locs = plan_args(self.abi, &ptypes, false);
         let regs = self.arg_regs();
+        // SysV variadic entry: save the argument registers into the frame block
+        // and fill the descriptor that `va_start` copies into the caller's
+        // va_list. The block is 24 bytes of descriptor followed by the 48-byte
+        // integer area and the 128-byte floating area.
+        if self.abi == Abi::SysV && f.variadic && f.va_slot != 0 {
+            let base = f.va_slot;
+            let mut gp_n = 0usize;
+            let mut fp_n = 0usize;
+            for l in locs.iter() {
+                match l {
+                    ArgLoc::Gp(r) => gp_n = gp_n.max(*r + 1),
+                    ArgLoc::Fp(k) => fp_n = fp_n.max(*k + 1),
+                    ArgLoc::Stack(_) => {}
+                }
+            }
+            self.emit(format_args!("  lea {}(%rbp), %r11", base + 24));
+            self.emit(format_args!("  movq %r11, {}(%rbp)", base + 16));
+            for (i, r) in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].iter().enumerate() {
+                self.emit(format_args!("  mov {}, {}(%r11)", r, 8 * i));
+            }
+            for k in 0..8 {
+                self.emit(format_args!("  movsd %xmm{}, {}(%r11)", k, 48 + 16 * k));
+            }
+            self.emit(format_args!("  movl ${}, {}(%rbp)", 8 * gp_n, base));
+            self.emit(format_args!("  movl ${}, {}(%rbp)", 48 + 16 * fp_n, base + 4));
+            self.w("  lea 16(%rbp), %rax");
+            self.emit(format_args!("  movq %rax, {}(%rbp)", base + 8));
+        }
         if sret == 1 && f.ret_slot != 0 {
             match locs[0] {
                 ArgLoc::Gp(r) => {

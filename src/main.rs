@@ -139,6 +139,11 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
     pp.define("__rcc__", "1");
     pp.define("__rcc_version__", "10407");
+    if abi == Abi::Win64 {
+        // The bundled headers need to know that unnamed arguments walk the
+        // shadow slots in eight-byte steps.
+        pp.define("__rcc_win64_abi__", "1");
+    }
     pp.define("__CHAR_BIT__", "8");
     pp.define("__BYTE_ORDER__", "1234");
     pp.define("__ORDER_LITTLE_ENDIAN__", "1234");
@@ -200,7 +205,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.15";
+const VERSION: &str = "1.4.16";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
