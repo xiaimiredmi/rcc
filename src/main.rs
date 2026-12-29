@@ -200,7 +200,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.14";
+const VERSION: &str = "1.4.15";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -964,14 +964,23 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let mut include_dirs = o.include_dirs.clone();
     let sys_inc = sys_include_dir();
-    if !o.host_headers {
+    if o.host_headers {
+        // The host's header trees come first: an SDK header shadows the copy we
+        // ship. Our own headers stay on the path as a fallback for names the
+        // host does not provide (unistd.h, io.h, windows.h on a bare install),
+        // and a name found in neither place is a hard error.
+        for d in system_include_dirs(o.abi) {
+            if !include_dirs.iter().any(|q| q == &d) {
+                include_dirs.push(d);
+            }
+        }
         include_dirs.push(sys_inc.clone());
-    }
-    // The host's own header trees come last, so rcc's headers always win and a
-    // missing header can still be satisfied by an SDK that happens to be there.
-    for d in system_include_dirs(o.abi) {
-        if !include_dirs.iter().any(|q| q == &d) {
-            include_dirs.push(d);
+    } else {
+        include_dirs.push(sys_inc.clone());
+        for d in system_include_dirs(o.abi) {
+            if !include_dirs.iter().any(|q| q == &d) {
+                include_dirs.push(d);
+            }
         }
     }
     if std::env::var("RCC_AS").is_ok() || std::env::var("RCC_CC").is_ok() {
