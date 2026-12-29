@@ -493,7 +493,7 @@ pub fn host_normalize(toks: Vec<Token>) -> Vec<Token> {
                     for a in &args[0] {
                         out.push(a.clone());
                     }
-                    for s in ["=", "(", "char", "*", ")"] {
+                    for s in ["=", "(", "char", "*", ")", "&"] {
                         out.push(renamed(t, s));
                     }
                     for a in &args[1] {

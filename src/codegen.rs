@@ -239,6 +239,15 @@ impl Codegen {
                 }
             }
         }
+        // Win64: the shadow slots are the argument home area a va_list walks
+        // through, so the four argument registers must also be laid down at
+        // rsp+0, +8, +16, +24 in argument order. This is what MSVC does, and it
+        // makes __va_start(&ap, last) point at the first unnamed slot.
+        if self.abi == Abi::Win64 {
+            for r in 0..4usize.min(regs.len()) {
+                self.emit(format_args!("  mov {}, {}(%rsp)", regs[r], r * 8));
+            }
+        }
         Ok(())
     }
 
