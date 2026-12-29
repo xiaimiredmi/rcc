@@ -31,6 +31,7 @@ _start:
   add %rsp, %rax
   mov %rax, __rcc_environ(%rip)
   and $-16, %rsp
+  call __rcc_stdio_setup
   call main
   mov %eax, %edi
   call exit
@@ -392,12 +393,18 @@ const CRT_WIN: &str = r#"
 .text
 .globl mainCRTStartup
 mainCRTStartup:
-  sub $40, %rsp
+  sub $56, %rsp
+  call *__imp_GetCommandLineA(%rip)
+  mov %rax, %rcx
+  call __rcc_build_args
+  call __rcc_stdio_setup
+  mov __rcc_argc(%rip), %ecx
+  mov __rcc_argv(%rip), %rdx
   call main
-  mov %eax, %ebx
+  mov %eax, 32(%rsp)
   call __rcc_flush
-  mov %ebx, %ecx
-  call *ExitProcess(%rip)
+  mov 32(%rsp), %ecx
+  call *__imp_ExitProcess(%rip)
   hlt
 
 .globl _exit
@@ -406,7 +413,7 @@ _exit:
   sub $40, %rsp
   call __rcc_flush
   mov %ebx, %ecx
-  call *ExitProcess(%rip)
+  call *__imp_ExitProcess(%rip)
   hlt
 
 .globl setjmp
@@ -450,41 +457,41 @@ longjmp:
 __rcc_flush:
   sub $40, %rsp
   mov $-11, %ecx
-  call *GetStdHandle(%rip)
+  call *__imp_GetStdHandle(%rip)
   mov %rax, %rcx
-  call *FlushFileBuffers(%rip)
+  call *__imp_FlushFileBuffers(%rip)
   mov $1, %ecx
-  call *Sleep(%rip)
+  call *__imp_Sleep(%rip)
   add $40, %rsp
   ret
 
 .globl __rcc_CreateFileA
 __rcc_CreateFileA:
-  jmp *CreateFileA(%rip)
+  jmp *__imp_CreateFileA(%rip)
 
 .globl __rcc_CloseHandle
 __rcc_CloseHandle:
-  jmp *CloseHandle(%rip)
+  jmp *__imp_CloseHandle(%rip)
 
 .globl __rcc_WriteFile
 __rcc_WriteFile:
-  jmp *WriteFile(%rip)
+  jmp *__imp_WriteFile(%rip)
 
 .globl __rcc_ReadFile
 __rcc_ReadFile:
-  jmp *ReadFile(%rip)
+  jmp *__imp_ReadFile(%rip)
 
 .globl __rcc_GetStdHandle
 __rcc_GetStdHandle:
-  jmp *GetStdHandle(%rip)
+  jmp *__imp_GetStdHandle(%rip)
 
 .globl __rcc_DeleteFileA
 __rcc_DeleteFileA:
-  jmp *DeleteFileA(%rip)
+  jmp *__imp_DeleteFileA(%rip)
 
 .globl __rcc_MoveFileA
 __rcc_MoveFileA:
-  jmp *MoveFileA(%rip)
+  jmp *__imp_MoveFileA(%rip)
 
 .globl __sys_write
 __sys_write:
@@ -495,13 +502,13 @@ __sys_write:
   mov %rdx, -16(%rbp)
   mov %r8, -24(%rbp)
   mov $-11, %ecx
-  call *GetStdHandle(%rip)
+  call *__imp_GetStdHandle(%rip)
   mov %rax, %rcx
   mov -16(%rbp), %rdx
   mov -24(%rbp), %r8
   lea -40(%rbp), %r9
   movq $0, 32(%rsp)
-  call *WriteFile(%rip)
+  call *__imp_WriteFile(%rip)
   mov -40(%rbp), %rax
   leave
   ret
@@ -545,6 +552,40 @@ printf:
   lea 48(%rbp), %rax
   mov %rax, __rcc_stk(%rip)
   call __rcc_vprintf2
+  leave
+  ret
+
+.globl fprintf
+fprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $96, %rsp
+  movzbl %al, %r10d
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  movsd %xmm4, 32(%rax)
+  movsd %xmm5, 40(%rax)
+  movsd %xmm6, 48(%rax)
+  movsd %xmm7, 56(%rax)
+  mov %r10d, __rcc_nfreg(%rip)
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -48(%rbp)
+  mov %r9, -40(%rbp)
+  lea -48(%rbp), %rax
+  mov %rax, __rcc_regs(%rip)
+  movl $2, __rcc_nreg(%rip)
+  movl $2, __rcc_fi0(%rip)
+  movl $2, __rcc_rbase(%rip)
+  lea 48(%rbp), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -8(%rbp), %rax
+  mov (%rax), %rcx
+  mov -16(%rbp), %rdx
+  call __rcc_vfprintf2
   leave
   ret
 
@@ -694,7 +735,14 @@ long __sys_time(void *t);
 long __sys_clock_gettime(long clk_id, void *ts);
 long __sys_lseek(long fd, long off, int whence);
 int __rcc_vfprintf2(long fd, char *fmt);
-struct timespec { long tv_sec; long tv_nsec; };
+struct timespec { long long tv_sec; long long tv_nsec; };
+struct tm {
+    int tm_sec; int tm_min; int tm_hour; int tm_mday; int tm_mon;
+    int tm_year; int tm_wday; int tm_yday; int tm_isdst;
+};
+typedef struct { int quot; int rem; } div_t;
+typedef struct { long long quot; long long rem; } ldiv_t;
+typedef struct { long long quot; long long rem; } lldiv_t;
 void _exit(int code);
 void __rcc_divzero(void);
 int __rcc_format2(char *buf, int cap, char *fmt);
@@ -705,6 +753,52 @@ int __rcc_rbase;
 long *__rcc_stk;
 // environment pointer captured by _start (x86-64 SysV); other backends leave 0
 char **__rcc_environ;
+// Win32/Win64 command line split into argv before main is entered
+int __rcc_argc;
+char **__rcc_argv;
+char __rcc_argline[8192];
+char *__rcc_argslot[260];
+void __rcc_build_args(char *cmd) {
+    char *p;
+    char *w;
+    int n;
+    if (cmd == 0) {
+        __rcc_argc = 0;
+        __rcc_argv = __rcc_argslot;
+        __rcc_argslot[0] = 0;
+        return;
+    }
+    p = cmd;
+    w = __rcc_argline;
+    while (*p && w < __rcc_argline + 8000) {
+        *w = *p;
+        w = w + 1;
+        p = p + 1;
+    }
+    *w = 0;
+    p = __rcc_argline;
+    n = 0;
+    while (*p && n < 255) {
+        while (*p == ' ' || *p == '\t') p = p + 1;
+        if (*p == 0) break;
+        if (*p == '"') {
+            p = p + 1;
+            __rcc_argslot[n] = p;
+            while (*p && *p != '"') p = p + 1;
+        } else {
+            __rcc_argslot[n] = p;
+            while (*p && *p != ' ' && *p != '\t') p = p + 1;
+        }
+        if (*p) {
+            *p = 0;
+            p = p + 1;
+        }
+        n = n + 1;
+    }
+    __rcc_argslot[n] = 0;
+    __rcc_argc = n;
+    __rcc_argv = __rcc_argslot;
+}
 // scanf source: 0 = stdin, 1 = memory string, 2 = FILE*
 int __rcc_scan_mode;
 char *__rcc_scan_src;
@@ -1952,7 +2046,7 @@ void free_aligned_sized(void *p, unsigned long align, unsigned long size) {
     free(p);
 }
 
-long time(long *t) {
+long long time(long long *t) {
 #ifdef __RCC_X64__
     return __sys_time(t);
 #else
@@ -1993,6 +2087,12 @@ static double __rcc_trunc(double x) {
     return x;
 }
 
+static double __rcc_nan_of(int neg);
+static double __rcc_inf_of(int neg);
+int __rcc_isnan(double x);
+int __rcc_isinf(double x);
+int __rcc_signbit(double x);
+
 double floor(double x) {
     double t = __rcc_trunc(x);
     if (x < 0.0 && t != x) return t - 1.0;
@@ -2015,10 +2115,25 @@ double round(double x) {
 }
 
 double fmod(double x, double y) {
-    double q;
-    if (y == 0.0) return 0.0;
-    q = (double)(long)(x / y);
-    return x - q * y;
+    double a;
+    double b;
+    int neg = 0;
+    if (y == 0.0) return __rcc_nan_of(0);
+    if (__rcc_isnan(x) || __rcc_isnan(y) || __rcc_isinf(x)) return __rcc_nan_of(0);
+    if (__rcc_isinf(y)) return x;
+    a = x;
+    b = y;
+    if (a < 0.0) {
+        a = -a;
+        neg = 1;
+    }
+    if (b < 0.0) b = -b;
+    while (a >= b) {
+        double d = b;
+        while (d * 2.0 > d && a >= d * 2.0) d = d * 2.0;
+        a = a - d;
+    }
+    return neg ? -a : a;
 }
 
 double exp(double x) {
@@ -2054,7 +2169,10 @@ double log(double x) {
     double s;
     double term;
     int i;
-    if (x <= 0.0) return 0.0;
+    if (x < 0.0) return __rcc_nan_of(0);
+    if (x == 0.0) return __rcc_inf_of(1);
+    if (__rcc_isnan(x)) return x;
+    if (__rcc_isinf(x)) return x;
     while (m >= 2.0) {
         m = m * 0.5;
         e = e + 1;
@@ -2074,8 +2192,23 @@ double log(double x) {
 }
 
 double pow(double x, double y) {
-    if (x <= 0.0) return 0.0;
-    return exp(y * log(x));
+    int neg = 0;
+    double r;
+    if (y == 0.0) return 1.0;
+    if (__rcc_isnan(x) || __rcc_isnan(y)) return __rcc_nan_of(0);
+    if (x == 0.0) {
+        if (y < 0.0) return __rcc_inf_of(0);
+        return 0.0;
+    }
+    if (x < 0.0) {
+        double yi = __rcc_trunc(y);
+        if (yi != y) return __rcc_nan_of(0);
+        if (fmod(yi, 2.0) != 0.0) neg = 1;
+        x = -x;
+    }
+    if (x == 1.0) return neg ? -1.0 : 1.0;
+    r = exp(y * log(x));
+    return neg ? -r : r;
 }
 
 double sin(double x) {
@@ -2541,9 +2674,22 @@ static int __rcc_file_next;
 static struct _RCC_FILE __rcc_file_stdin = {0, 0};
 static struct _RCC_FILE __rcc_file_stdout = {1, 0};
 static struct _RCC_FILE __rcc_file_stderr = {2, 0};
-FILE *stdin = &__rcc_file_stdin;
-FILE *stdout = &__rcc_file_stdout;
-FILE *stderr = &__rcc_file_stderr;
+FILE *stdin;
+FILE *stdout;
+FILE *stderr;
+
+/* rcc's ELF backend does not patch pointer initialisers that live inside the
+ * built-in runtime object, so the three standard streams are wired up at run
+ * time instead of with static initialisers. Every stdio entry point calls this
+ * before it touches a FILE pointer, and _start calls it once before main. */
+static int __rcc_stdio_ready;
+void __rcc_stdio_setup(void) {
+    if (__rcc_stdio_ready != 0) return;
+    __rcc_stdio_ready = 1;
+    stdin = &__rcc_file_stdin;
+    stdout = &__rcc_file_stdout;
+    stderr = &__rcc_file_stderr;
+}
 
 /* open a file: m = 0 read-only / 1 write (truncate) / 2 append */
 static long __rcc_open(char *path, int m) {
@@ -2767,7 +2913,7 @@ int setvbuf(FILE *fp, char *buf, int mode, unsigned long size) {
     return 0;
 }
 
-#ifndef __RCC_X64__
+#if !defined(__RCC_X64__) && !defined(__RCC_WIN64__)
 // The variadic formatting shim only exists on x86-64; other backends return
 // an explicit failure instead of silently producing wrong output.
 int fprintf(FILE *fp, char *fmt) {
@@ -3142,6 +3288,605 @@ char *setlocale(int category, char *locale) {
 
 struct lconv *localeconv(void) {
     return &__rcc_lconv;
+}
+
+/* ------------------------------------------------------------------ */
+/* IEEE 754 inspection helpers                                        */
+/* ------------------------------------------------------------------ */
+
+union __rcc_fp {
+    double d;
+    unsigned long long u;
+};
+
+static double __rcc_nan_of(int neg) {
+    union __rcc_fp v;
+    v.u = 0x7ff8000000000000ULL;
+    if (neg) v.u = 0xfff8000000000000ULL;
+    return v.d;
+}
+
+static double __rcc_inf_of(int neg) {
+    union __rcc_fp v;
+    v.u = 0x7ff0000000000000ULL;
+    if (neg) v.u = 0xfff0000000000000ULL;
+    return v.d;
+}
+
+double __rcc_nan_value(void) {
+    return __rcc_nan_of(0);
+}
+
+double __rcc_inf_value(void) {
+    return __rcc_inf_of(0);
+}
+
+double nan(char *tag) {
+    tag = tag;
+    return __rcc_nan_of(0);
+}
+
+int __rcc_isnan(double x) {
+    union __rcc_fp v;
+    v.d = x;
+    return ((v.u >> 52) & 0x7ff) == 0x7ff && (v.u & 0xfffffffffffffULL) != 0;
+}
+
+int __rcc_isinf(double x) {
+    union __rcc_fp v;
+    v.d = x;
+    return ((v.u >> 52) & 0x7ff) == 0x7ff && (v.u & 0xfffffffffffffULL) == 0;
+}
+
+int __rcc_signbit(double x) {
+    union __rcc_fp v;
+    v.d = x;
+    return (int)(v.u >> 63);
+}
+
+int __rcc_fpclassify(double x) {
+    union __rcc_fp v;
+    int e;
+    v.d = x;
+    e = (int)((v.u >> 52) & 0x7ff);
+    if (e == 0x7ff) {
+        if ((v.u & 0xfffffffffffffULL) != 0) return 0;
+        return 1;
+    }
+    if (e == 0) {
+        if ((v.u & 0xfffffffffffffULL) == 0) return 2;
+        return 3;
+    }
+    return 4;
+}
+
+/* ------------------------------------------------------------------ */
+/* libm: the functions whose absence broke ordinary numeric code      */
+/* ------------------------------------------------------------------ */
+
+double log10(double x) {
+    return log(x) * 0.43429448190325182765;
+}
+
+double log2(double x) {
+    return log(x) * 1.44269504088896340736;
+}
+
+double exp2(double x) {
+    return exp(x * 0.69314718055994530942);
+}
+
+double ldexp(double x, int n) {
+    if (n > 4096) n = 4096;
+    if (n < -4096) n = -4096;
+    while (n >= 64) {
+        x = x * 1.8446744073709552e19;
+        n = n - 64;
+    }
+    while (n <= -64) {
+        x = x / 1.8446744073709552e19;
+        n = n + 64;
+    }
+    while (n > 0) {
+        x = x * 2.0;
+        n = n - 1;
+    }
+    while (n < 0) {
+        x = x * 0.5;
+        n = n + 1;
+    }
+    return x;
+}
+
+double scalbn(double x, int n) {
+    return ldexp(x, n);
+}
+
+double scalbln(double x, long n) {
+    return ldexp(x, (int)n);
+}
+
+double frexp(double x, int *e) {
+    int n = 0;
+    double m = x;
+    if (x == 0.0 || __rcc_isnan(x) || __rcc_isinf(x)) {
+        *e = 0;
+        return x;
+    }
+    while (m >= 1.0) {
+        m = m * 0.5;
+        n = n + 1;
+    }
+    while (m < 0.5) {
+        m = m * 2.0;
+        n = n - 1;
+    }
+    *e = n;
+    return m;
+}
+
+double modf(double x, double *ip) {
+    double t = __rcc_trunc(x);
+    *ip = t;
+    return x - t;
+}
+
+double hypot(double x, double y) {
+    double a = fabs(x);
+    double b = fabs(y);
+    double t;
+    if (__rcc_isnan(a) || __rcc_isnan(b)) return __rcc_nan_of(0);
+    if (__rcc_isinf(a) || __rcc_isinf(b)) return __rcc_inf_of(0);
+    if (a < b) {
+        t = a;
+        a = b;
+        b = t;
+    }
+    if (a == 0.0) return 0.0;
+    t = b / a;
+    return a * sqrt(1.0 + t * t);
+}
+
+double cbrt(double x) {
+    int neg = 0;
+    double r;
+    int i;
+    if (x == 0.0) return 0.0;
+    if (__rcc_isnan(x)) return __rcc_nan_of(0);
+    if (__rcc_isinf(x)) return x;
+    if (x < 0.0) {
+        neg = 1;
+        x = -x;
+    }
+    r = exp(log(x) / 3.0);
+    for (i = 0; i < 4; i = i + 1) {
+        r = (2.0 * r + x / (r * r)) / 3.0;
+    }
+    return neg ? -r : r;
+}
+
+double fmax(double x, double y) {
+    if (__rcc_isnan(x)) return y;
+    if (__rcc_isnan(y)) return x;
+    return x > y ? x : y;
+}
+
+double fmin(double x, double y) {
+    if (__rcc_isnan(x)) return y;
+    if (__rcc_isnan(y)) return x;
+    return x < y ? x : y;
+}
+
+double fdim(double x, double y) {
+    if (__rcc_isnan(x) || __rcc_isnan(y)) return __rcc_nan_of(0);
+    return x > y ? x - y : 0.0;
+}
+
+double copysign(double x, double y) {
+    double a = fabs(x);
+    return __rcc_signbit(y) ? -a : a;
+}
+
+static int __rcc_is_even(double v) {
+    double t = __rcc_trunc(v);
+    double h = t * 0.5;
+    return __rcc_trunc(h) == h;
+}
+
+double rint(double x) {
+    double f;
+    double d;
+    if (__rcc_isnan(x) || __rcc_isinf(x)) return x;
+    f = floor(x);
+    d = x - f;
+    if (d < 0.5) return f;
+    if (d > 0.5) return f + 1.0;
+    if (__rcc_is_even(f)) return f;
+    return f + 1.0;
+}
+
+double nearbyint(double x) {
+    return rint(x);
+}
+
+double nextafter(double x, double y) {
+    int e = 0;
+    double ulp;
+    if (__rcc_isnan(x) || __rcc_isnan(y)) return __rcc_nan_of(0);
+    if (x == y) return y;
+    if (x == 0.0) {
+        return y > 0.0 ? 4.94065645841246544177e-324 : -4.94065645841246544177e-324;
+    }
+    frexp(x, &e);
+    ulp = ldexp(1.0, e - 53);
+    return y > x ? x + ulp : x - ulp;
+}
+
+double remainder(double x, double y) {
+    double r;
+    if (y == 0.0) return __rcc_nan_of(0);
+    r = fmod(x, y);
+    if (fabs(r) > fabs(y) * 0.5) {
+        if (r > 0.0) r = r - fabs(y);
+        else r = r + fabs(y);
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* string.h extras                                                    */
+/* ------------------------------------------------------------------ */
+
+unsigned long strspn(char *s, char *accept) {
+    unsigned long n = 0;
+    while (s[n] != 0) {
+        int hit = 0;
+        int k = 0;
+        while (accept[k] != 0) {
+            if (s[n] == accept[k]) hit = 1;
+            k = k + 1;
+        }
+        if (!hit) return n;
+        n = n + 1;
+    }
+    return n;
+}
+
+unsigned long strcspn(char *s, char *reject) {
+    unsigned long n = 0;
+    while (s[n] != 0) {
+        int k = 0;
+        while (reject[k] != 0) {
+            if (s[n] == reject[k]) return n;
+            k = k + 1;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+char *strpbrk(char *s, char *accept) {
+    unsigned long n = strcspn(s, accept);
+    if (s[n] == 0) return 0;
+    return s + n;
+}
+
+int strcoll(char *a, char *b) {
+    return strcmp(a, b);
+}
+
+int strcasecmp(char *a, char *b) {
+    unsigned long i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        int ca = (int)(unsigned char)a[i];
+        int cb = (int)(unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = ca + 32;
+        if (cb >= 'A' && cb <= 'Z') cb = cb + 32;
+        if (ca != cb) return ca - cb;
+        i = i + 1;
+    }
+    return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+}
+
+int strncasecmp(char *a, char *b, unsigned long n) {
+    unsigned long i = 0;
+    while (i < n && a[i] != 0 && b[i] != 0) {
+        int ca = (int)(unsigned char)a[i];
+        int cb = (int)(unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = ca + 32;
+        if (cb >= 'A' && cb <= 'Z') cb = cb + 32;
+        if (ca != cb) return ca - cb;
+        i = i + 1;
+    }
+    if (i == n) return 0;
+    return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+}
+
+/* ------------------------------------------------------------------ */
+/* stdlib.h extras                                                    */
+/* ------------------------------------------------------------------ */
+
+unsigned long strnlen(char *s, unsigned long maxlen) {
+    unsigned long n = 0;
+    while (n < maxlen && s[n] != 0) n = n + 1;
+    return n;
+}
+
+div_t div(int a, int b) {
+    div_t r;
+    r.quot = a / b;
+    r.rem = a % b;
+    return r;
+}
+
+ldiv_t ldiv(long long a, long long b) {
+    ldiv_t r;
+    r.quot = a / b;
+    r.rem = a % b;
+    return r;
+}
+
+lldiv_t lldiv(long long a, long long b) {
+    lldiv_t r;
+    r.quot = a / b;
+    r.rem = a % b;
+    return r;
+}
+
+long long llabs(long long x) {
+    if (x < 0) return -x;
+    return x;
+}
+
+long long atoll(char *s) {
+    return (long long)strtoll(s, 0, 10);
+}
+
+float strtof(char *s, char **end) {
+    return (float)strtod(s, end);
+}
+
+long double strtold(char *s, char **end) {
+    return (long double)strtod(s, end);
+}
+
+/* ------------------------------------------------------------------ */
+/* ctype.h extras                                                     */
+/* ------------------------------------------------------------------ */
+
+int isxdigit(int c) {
+    if (c >= '0' && c <= '9') return 1;
+    if (c >= 'a' && c <= 'f') return 1;
+    if (c >= 'A' && c <= 'F') return 1;
+    return 0;
+}
+
+int isblank(int c) {
+    return c == ' ' || c == '\t';
+}
+
+int iscntrl(int c) {
+    if (c >= 0 && c < 32) return 1;
+    return c == 127;
+}
+
+int isgraph(int c) {
+    return c > 32 && c < 127;
+}
+
+/* ------------------------------------------------------------------ */
+/* time.h: calendar arithmetic in UTC                                 */
+/* ------------------------------------------------------------------ */
+
+static long __rcc_floor_div(long a, long b) {
+    long q = a / b;
+    if (a % b != 0 && ((a < 0) != (b < 0))) q = q - 1;
+    return q;
+}
+
+static void __rcc_civil_from_days(long z, int *py, int *pm, int *pd) {
+    long era;
+    long doe;
+    long yoe;
+    long y;
+    long doy;
+    long mp;
+    long d;
+    long m;
+    z = z + 719468;
+    era = __rcc_floor_div(z, 146097);
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    *py = (int)(y + (m <= 2));
+    *pm = (int)m;
+    *pd = (int)d;
+}
+
+static long __rcc_days_from_civil(long y, long m, long d) {
+    long era;
+    long yoe;
+    long doy;
+    long doe;
+    y = y - (m <= 2);
+    era = __rcc_floor_div(y, 400);
+    yoe = y - era * 400;
+    doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static struct tm __rcc_tm_one;
+static char __rcc_asctime_buf[32];
+
+struct tm *gmtime(long long *t) {
+    long secs = *t;
+    long days = __rcc_floor_div(secs, 86400);
+    long rem = secs - days * 86400;
+    int y = 1970;
+    int m = 1;
+    int d = 1;
+    long wd;
+    __rcc_civil_from_days(days, &y, &m, &d);
+    __rcc_tm_one.tm_hour = (int)(rem / 3600);
+    __rcc_tm_one.tm_min = (int)((rem % 3600) / 60);
+    __rcc_tm_one.tm_sec = (int)(rem % 60);
+    __rcc_tm_one.tm_mday = d;
+    __rcc_tm_one.tm_mon = m - 1;
+    __rcc_tm_one.tm_year = y - 1900;
+    wd = days + 4;
+    wd = wd % 7;
+    if (wd < 0) wd = wd + 7;
+    __rcc_tm_one.tm_wday = (int)wd;
+    __rcc_tm_one.tm_yday = (int)(days - __rcc_days_from_civil(y, 1, 1));
+    __rcc_tm_one.tm_isdst = 0;
+    return &__rcc_tm_one;
+}
+
+/* rcc has no timezone database: localtime is UTC and tm_isdst stays 0. */
+struct tm *localtime(long long *t) {
+    return gmtime(t);
+}
+
+long long mktime(struct tm *tm) {
+    long days = __rcc_days_from_civil(tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday);
+    return days * 86400 + (long)tm->tm_hour * 3600 + (long)tm->tm_min * 60 + (long)tm->tm_sec;
+}
+
+double difftime(long long t1, long long t0) {
+    return (double)(t1 - t0);
+}
+
+static unsigned long __rcc_str_put(char *buf, unsigned long cap, unsigned long pos, char c) {
+    if (pos + 1 < cap) buf[pos] = c;
+    return pos + 1;
+}
+
+static unsigned long __rcc_str_num(char *buf, unsigned long cap, unsigned long pos, long v, int width) {
+    char tmp[24];
+    int n = 0;
+    unsigned long u;
+    if (v < 0) {
+        pos = __rcc_str_put(buf, cap, pos, '-');
+        u = (unsigned long)(-v);
+    } else {
+        u = (unsigned long)v;
+    }
+    if (u == 0) {
+        tmp[n] = '0';
+        n = 1;
+    }
+    while (u > 0) {
+        tmp[n] = (char)('0' + (int)(u % 10));
+        u = u / 10;
+        n = n + 1;
+    }
+    while (n < width) {
+        pos = __rcc_str_put(buf, cap, pos, '0');
+        width = width - 1;
+    }
+    while (n > 0) {
+        n = n - 1;
+        pos = __rcc_str_put(buf, cap, pos, tmp[n]);
+    }
+    return pos;
+}
+
+static char *__rcc_day_short[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+static char *__rcc_day_long[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+static char *__rcc_mon_short[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+static char *__rcc_mon_long[12] = {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"};
+
+static unsigned long __rcc_str_text(char *buf, unsigned long cap, unsigned long pos, char *s) {
+    int i = 0;
+    while (s[i] != 0) {
+        pos = __rcc_str_put(buf, cap, pos, s[i]);
+        i = i + 1;
+    }
+    return pos;
+}
+
+unsigned long strftime(char *buf, unsigned long cap, char *fmt, struct tm *tm) {
+    unsigned long pos = 0;
+    int i = 0;
+    if (cap == 0) return 0;
+    while (fmt[i] != 0) {
+        if (fmt[i] != '%') {
+            pos = __rcc_str_put(buf, cap, pos, fmt[i]);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if (fmt[i] == 0) break;
+        if (fmt[i] == 'Y') pos = __rcc_str_num(buf, cap, pos, tm->tm_year + 1900, 4);
+        else if (fmt[i] == 'y') {
+            int v = (tm->tm_year + 1900) % 100;
+            if (v < 0) v = v + 100;
+            pos = __rcc_str_num(buf, cap, pos, v, 2);
+        } else if (fmt[i] == 'm') pos = __rcc_str_num(buf, cap, pos, tm->tm_mon + 1, 2);
+        else if (fmt[i] == 'd') pos = __rcc_str_num(buf, cap, pos, tm->tm_mday, 2);
+        else if (fmt[i] == 'e') {
+            if (tm->tm_mday < 10) pos = __rcc_str_put(buf, cap, pos, ' ');
+            pos = __rcc_str_num(buf, cap, pos, tm->tm_mday, 1);
+        } else if (fmt[i] == 'H') pos = __rcc_str_num(buf, cap, pos, tm->tm_hour, 2);
+        else if (fmt[i] == 'I') {
+            int h = tm->tm_hour % 12;
+            if (h == 0) h = 12;
+            pos = __rcc_str_num(buf, cap, pos, h, 2);
+        } else if (fmt[i] == 'M') pos = __rcc_str_num(buf, cap, pos, tm->tm_min, 2);
+        else if (fmt[i] == 'S') pos = __rcc_str_num(buf, cap, pos, tm->tm_sec, 2);
+        else if (fmt[i] == 'j') pos = __rcc_str_num(buf, cap, pos, tm->tm_yday + 1, 3);
+        else if (fmt[i] == 'a') pos = __rcc_str_text(buf, cap, pos, __rcc_day_short[tm->tm_wday % 7]);
+        else if (fmt[i] == 'A') pos = __rcc_str_text(buf, cap, pos, __rcc_day_long[tm->tm_wday % 7]);
+        else if (fmt[i] == 'b') pos = __rcc_str_text(buf, cap, pos, __rcc_mon_short[tm->tm_mon % 12]);
+        else if (fmt[i] == 'B') pos = __rcc_str_text(buf, cap, pos, __rcc_mon_long[tm->tm_mon % 12]);
+        else if (fmt[i] == 'p') {
+            if (tm->tm_hour < 12) pos = __rcc_str_text(buf, cap, pos, "AM");
+            else pos = __rcc_str_text(buf, cap, pos, "PM");
+        } else if (fmt[i] == 'Z') pos = __rcc_str_text(buf, cap, pos, "UTC");
+        else if (fmt[i] == 'n') pos = __rcc_str_put(buf, cap, pos, '\n');
+        else if (fmt[i] == 't') pos = __rcc_str_put(buf, cap, pos, '\t');
+        else if (fmt[i] == '%') pos = __rcc_str_put(buf, cap, pos, '%');
+        else {
+            pos = __rcc_str_put(buf, cap, pos, '%');
+            pos = __rcc_str_put(buf, cap, pos, fmt[i]);
+        }
+        i = i + 1;
+    }
+    if (pos < cap) buf[pos] = 0;
+    else buf[cap - 1] = 0;
+    return pos;
+}
+
+char *asctime(struct tm *tm) {
+    int n = 0;
+    int i;
+    n = (int)__rcc_str_text(__rcc_asctime_buf, 32, 0, __rcc_day_short[tm->tm_wday % 7]);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ' ');
+    n = (int)__rcc_str_text(__rcc_asctime_buf, 32, (unsigned long)n, __rcc_mon_short[tm->tm_mon % 12]);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ' ');
+    if (tm->tm_mday < 10) n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ' ');
+    n = (int)__rcc_str_num(__rcc_asctime_buf, 32, (unsigned long)n, tm->tm_mday, 1);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ' ');
+    n = (int)__rcc_str_num(__rcc_asctime_buf, 32, (unsigned long)n, tm->tm_hour, 2);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ':');
+    n = (int)__rcc_str_num(__rcc_asctime_buf, 32, (unsigned long)n, tm->tm_min, 2);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ':');
+    n = (int)__rcc_str_num(__rcc_asctime_buf, 32, (unsigned long)n, tm->tm_sec, 2);
+    n = (int)__rcc_str_put(__rcc_asctime_buf, 32, (unsigned long)n, ' ');
+    n = (int)__rcc_str_num(__rcc_asctime_buf, 32, (unsigned long)n, tm->tm_year + 1900, 4);
+    for (i = n; i < 26; i = i + 1) __rcc_asctime_buf[i] = ' ';
+    __rcc_asctime_buf[26] = '\n';
+    __rcc_asctime_buf[27] = 0;
+    return __rcc_asctime_buf;
+}
+
+char *ctime(long long *t) {
+    return asctime(localtime(t));
 }
 "#;
 

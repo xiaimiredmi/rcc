@@ -843,7 +843,7 @@ pub fn write_elf_arm32(m: &Merged, entry: &str, out: &str) -> Result<(), String>
 
 pub const SEC_IDATA: u8 = 4;
 
-const IMPORTS: [&str; 10] = [
+const KERNEL32_IMPORTS: [&str; 20] = [
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -854,48 +854,206 @@ const IMPORTS: [&str; 10] = [
     "Sleep",
     "DeleteFileA",
     "MoveFileA",
+    "GetModuleHandleA",
+    "GetCommandLineA",
+    "GetTickCount64",
+    "GetTickCount",
+    "QueryPerformanceCounter",
+    "QueryPerformanceFrequency",
+    "LoadLibraryA",
+    "GetProcAddress",
+    "FreeLibrary",
+    "MultiByteToWideChar",
 ];
+
+// A GUI program needs the window manager, so the PE writer imports from
+// user32.dll and gdi32.dll as well. Every name below gets an IAT slot whether
+// or not the program calls it; an unused slot costs eight bytes of .idata and
+// one thunk the loader never touches.
+const USER32_IMPORTS: [&str; 42] = [
+    "MessageBoxA",
+    "MessageBeep",
+    "RegisterClassA",
+    "RegisterClassExA",
+    "UnregisterClassA",
+    "CreateWindowExA",
+    "DestroyWindow",
+    "ShowWindow",
+    "UpdateWindow",
+    "SetWindowTextA",
+    "GetWindowTextA",
+    "GetMessageA",
+    "PeekMessageA",
+    "TranslateMessage",
+    "DispatchMessageA",
+    "PostQuitMessage",
+    "PostMessageA",
+    "SendMessageA",
+    "DefWindowProcA",
+    "InvalidateRect",
+    "BeginPaint",
+    "EndPaint",
+    "GetClientRect",
+    "GetDC",
+    "ReleaseDC",
+    "SetTimer",
+    "KillTimer",
+    "LoadCursorA",
+    "LoadIconA",
+    "GetSystemMetrics",
+    "DrawTextA",
+    "SetFocus",
+    "FindWindowA",
+    "GetCursorPos",
+    "SetCursorPos",
+    "ShowCursor",
+    "SetCapture",
+    "ReleaseCapture",
+    "ClipCursor",
+    "ClientToScreen",
+    "SetWindowPos",
+    "SetProcessDPIAware",
+];
+
+const GDI32_IMPORTS: [&str; 18] = [
+    "TextOutA",
+    "SetTextColor",
+    "SetBkColor",
+    "SetBkMode",
+    "GetStockObject",
+    "CreateSolidBrush",
+    "SelectObject",
+    "DeleteObject",
+    "Rectangle",
+    "Ellipse",
+    "MoveToEx",
+    "LineTo",
+    "CreateDIBSection",
+    "CreateCompatibleDC",
+    "DeleteDC",
+    "BitBlt",
+    "StretchDIBits",
+    "SetStretchBltMode",
+];
+
+/// (DLL name, imported names) in the order the import descriptors are written.
+fn import_groups() -> [(&'static str, &'static [&'static str]); 3] {
+    [
+        ("kernel32.dll", &KERNEL32_IMPORTS),
+        ("user32.dll", &USER32_IMPORTS),
+        ("gdi32.dll", &GDI32_IMPORTS),
+    ]
+}
+
+/// Import only the names the image actually references. A PE resolves every
+/// entry of every descriptor at load time, so carrying names nobody calls turns
+/// an unused API into a startup failure; it also keeps .idata small.
+fn import_plan(m: &Merged) -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for (dll, names) in import_groups().iter() {
+        let used: Vec<&'static str> = names
+            .iter()
+            .filter(|n| {
+                m.fixups.iter().any(|(_, _, sym, _, _)| {
+                    let bare = sym.strip_prefix("__imp_").unwrap_or(sym.as_str());
+                    bare == **n
+                })
+            })
+            .copied()
+            .collect();
+        if !used.is_empty() {
+            out.push((*dll, used));
+        }
+    }
+    out
+}
+
+/// One six-byte jump per imported name, placed at the end of .text. A call to
+/// `MessageBoxA` compiles to a direct `call`, so the symbol has to resolve to
+/// code, not to a slot in .idata; the stub is that code and it hops through the
+/// IAT. `__imp_<name>` keeps the raw slot address for hand-written assembly that
+/// dereferences it itself.
+fn import_stubs(
+    iat_syms: &[(String, u64)],
+    stub_base: u64,
+    image_base: u64,
+    text_rva: u64,
+    idata_rva: u64,
+    pe32: bool,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (i, (_, slot)) in iat_syms.iter().enumerate() {
+        let stub_va = image_base + text_rva + stub_base + i as u64 * 6;
+        let target = image_base + idata_rva + *slot;
+        out.push(0xFF);
+        out.push(0x25);
+        if pe32 {
+            out.extend_from_slice(&((target & 0xFFFF_FFFF) as u32).to_le_bytes());
+        } else {
+            let disp = target as i64 - (stub_va as i64 + 6);
+            out.extend_from_slice(&(disp as i32).to_le_bytes());
+        }
+    }
+    out
+}
 
 fn rva_align(v: u64, a: u64) -> u64 {
     align_up(v, a)
 }
 
 /// Build the import directory. When `pe32` is true the thunk entries are 32-bit (PE32), otherwise 64-bit (PE32+).
-/// `dll_name` is the DLL name recorded in the import descriptor.
+/// Layout: one import descriptor per DLL plus a zero terminator, then every ILT
+/// block, then every IAT block laid out back to back so the IAT directory can
+/// describe them as one range.
 fn build_idata(
     idata_rva: u64,
     pe32: bool,
-    dll_name: &str,
-) -> (Vec<u8>, Vec<(String, u64)>, u64) {
-    let n = IMPORTS.len();
+    groups: &[(&'static str, Vec<&'static str>)],
+) -> (Vec<u8>, Vec<(String, u64)>, u64, u64) {
     let ent = if pe32 { 4u64 } else { 8 };
-    // Two import descriptor slots: the first is the real descriptor, the second is all zeros acting as
-    // the list terminator; without it the loader misreads ILT/IAT bytes as the next descriptor's DLL name.
-    let desc_off: u64 = 0;
-    let ilt_off: u64 = 40;
-    let iat_off: u64 = ilt_off + (n as u64 + 1) * ent;
-    let mut hn_off: u64 = iat_off + (n as u64 + 1) * ent;
+    let ndesc = groups.len() as u64;
+    let desc_bytes = (ndesc + 1) * 20;
+    let mut ilt_off = desc_bytes;
+    let mut iat_off = ilt_off;
+    for (_, names) in groups.iter() {
+        iat_off += (names.len() as u64 + 1) * ent;
+    }
+    let mut hn_off = iat_off;
+    for (_, names) in groups.iter() {
+        hn_off += (names.len() as u64 + 1) * ent;
+    }
 
     let mut hint_names: Vec<(u64, Vec<u8>)> = Vec::new();
-    for name in IMPORTS.iter() {
-        let mut b = Vec::new();
-        b.extend_from_slice(&0u16.to_le_bytes());
-        b.extend_from_slice(name.as_bytes());
-        b.push(0);
-        if b.len() % 2 == 1 {
+    for (_, names) in groups.iter() {
+        for name in names.iter() {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
             b.push(0);
+            if b.len() % 2 == 1 {
+                b.push(0);
+            }
+            hint_names.push((hn_off, b));
+            hn_off += hint_names.last().unwrap().1.len() as u64;
         }
-        hint_names.push((hn_off, b));
-        hn_off += hint_names.last().unwrap().1.len() as u64;
     }
-    let dll_off = hn_off;
-    let mut dll = dll_name.as_bytes().to_vec();
-    dll.push(0);
 
-    let total = (dll_off + dll.len() as u64) as usize;
+    let mut dll_offs: Vec<u64> = Vec::new();
+    let mut dll_bytes: Vec<Vec<u8>> = Vec::new();
+    for (dll, _) in groups.iter() {
+        let mut d = dll.as_bytes().to_vec();
+        d.push(0);
+        if (hn_off + d.len() as u64) % 2 == 1 {
+            d.push(0);
+        }
+        dll_offs.push(hn_off);
+        hn_off += d.len() as u64;
+        dll_bytes.push(d);
+    }
+
+    let total = hn_off as usize;
     let mut buf = vec![0u8; total];
 
-    // Import descriptor
     let put32 = |buf: &mut Vec<u8>, off: u64, v: u32| {
         let o = off as usize;
         buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -908,24 +1066,42 @@ fn build_idata(
             buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
         }
     };
-    put32(&mut buf, desc_off, (idata_rva + ilt_off) as u32);
-    put32(&mut buf, desc_off + 12, (idata_rva + dll_off) as u32);
-    put32(&mut buf, desc_off + 16, (idata_rva + iat_off) as u32);
 
+    // Descriptors, ILT and IAT blocks, in group order.
+    let mut cur_ilt = desc_bytes;
+    let mut cur_iat = iat_off;
+    let mut hn = 0usize;
     let mut iat_syms: Vec<(String, u64)> = Vec::new();
-    for (i, (hn, _)) in hint_names.iter().enumerate() {
-        let ent_addr = (idata_rva + hn) as u64;
-        put_ent(&mut buf, ilt_off + (i as u64) * ent, ent_addr);
-        put_ent(&mut buf, iat_off + (i as u64) * ent, ent_addr);
-        iat_syms.push((IMPORTS[i].to_string(), iat_off + (i as u64) * ent));
+    for (gi, (_, names)) in groups.iter().enumerate() {
+        let d_off = gi as u64 * 20;
+        put32(&mut buf, d_off, (idata_rva + cur_ilt) as u32);
+        put32(&mut buf, d_off + 12, (idata_rva + dll_offs[gi]) as u32);
+        put32(&mut buf, d_off + 16, (idata_rva + cur_iat) as u32);
+        for (k, name) in names.iter().enumerate() {
+            let (hnoff, _) = hint_names[hn + k];
+            let ent_addr = (idata_rva + hnoff) as u64;
+            put_ent(&mut buf, cur_ilt + k as u64 * ent, ent_addr);
+            put_ent(&mut buf, cur_iat + k as u64 * ent, ent_addr);
+            iat_syms.push(((*name).to_string(), cur_iat + k as u64 * ent));
+        }
+        hn += names.len();
+        cur_ilt += (names.len() as u64 + 1) * ent;
+        cur_iat += (names.len() as u64 + 1) * ent;
     }
+
     for (off, bytes) in hint_names.iter() {
         let o = *off as usize;
         buf[o..o + bytes.len()].copy_from_slice(bytes);
     }
-    let o = dll_off as usize;
-    buf[o..o + dll.len()].copy_from_slice(&dll);
-    (buf, iat_syms, iat_off)
+    for (i, d) in dll_bytes.iter().enumerate() {
+        let o = dll_offs[i] as usize;
+        buf[o..o + d.len()].copy_from_slice(d);
+    }
+    let iat_entries: u64 = groups
+        .iter()
+        .map(|(_, names)| names.len() as u64 + 1)
+        .sum();
+    (buf, iat_syms, iat_off, iat_entries)
 }
 
 pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
@@ -941,23 +1117,27 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let text_rva = sec_align;
     // The .text section holds both code and read-only data, so the raw size must count both,
     // otherwise the later resize would truncate rodata (string constants)
-    let text_raw_size = rva_align((m.text.len() + m.rodata.len()) as u64, file_align).max(file_align);
+    let stub_base = (m.text.len() + m.rodata.len()) as u64;
+    let stub_len = 6u64 * import_plan(m).iter().map(|(_, n)| n.len() as u64).sum::<u64>();
+    let text_raw_size = rva_align(stub_base + stub_len, file_align).max(file_align);
     // Note: rodata is appended to the end of .text, so .data's RVA must skip rodata,
     // otherwise .data's virtual address would cover the string constants (manifesting as printf printing nothing)
-    let text_vsize = (m.text.len() + m.rodata.len()) as u64;
+    let text_vsize = stub_base + stub_len;
     let data_rva = rva_align(text_rva + text_vsize, sec_align);
     let data_raw_size = rva_align(m.data.len() as u64, file_align);
     let data_vsize = m.data.len() as u64 + m.bss_len;
     let idata_rva = rva_align(data_rva + data_vsize.max(1), sec_align);
 
-    let (idata, iat_syms, iat_off) = build_idata(idata_rva, false, "kernel32.dll");
+    let plan = import_plan(m);
+    let (idata, iat_syms, iat_off, iat_entries) = build_idata(idata_rva, false, &plan);
     let idata_raw_size = rva_align(idata.len() as u64, file_align).max(file_align);
     let image_size = rva_align(idata_rva + idata.len() as u64, sec_align);
 
     // add the IAT symbols
     let mut syms = m.syms.clone();
-    for (name, off) in iat_syms.iter() {
-        syms.insert(name.clone(), (SEC_IDATA, *off));
+    for (i, (name, off)) in iat_syms.iter().enumerate() {
+        syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        syms.insert(format!("__imp_{}", name), (SEC_IDATA, *off));
     }
 
     let vaddr = |sec: u8, off: u64| -> u64 {
@@ -980,8 +1160,10 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let entry_rva = text_rva + eoff;
 
     // merge text/rodata into one section (rodata immediately follows text)
+    let stubs = import_stubs(&iat_syms, stub_base, image_base, text_rva, idata_rva, image_base == 0x400000);
     let mut text = m.text.clone();
     text.extend_from_slice(&m.rodata);
+    text.extend_from_slice(&stubs);
     text.resize(text_raw_size as usize, 0);
     let mut data = m.data.clone();
     if data_raw_size > 0 {
@@ -1095,9 +1277,9 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     // data directories: [1] import, [12] IAT
     let dd = 0x70;
     p32(&mut opt, dd + 8, idata_rva as u32);
-    p32(&mut opt, dd + 12, 40u32);
+    p32(&mut opt, dd + 12, 80u32);
     p32(&mut opt, dd + 12 * 8, (idata_rva + iat_off) as u32);
-    p32(&mut opt, dd + 12 * 8 + 4, (IMPORTS.len() as u32 + 1) * 8);
+    p32(&mut opt, dd + 12 * 8 + 4, (iat_entries as u32) * 8);
     f.extend_from_slice(&opt);
 
     // Section headers
@@ -1177,8 +1359,10 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let size_of_headers = rva_align(hdr_size, file_align);
 
     let text_rva = sec_align;
-    let text_raw_size = rva_align((m.text.len() + m.rodata.len()) as u64, file_align).max(file_align);
-    let text_vsize = (m.text.len() + m.rodata.len()) as u64;
+    let stub_base = (m.text.len() + m.rodata.len()) as u64;
+    let stub_len = 6u64 * import_plan(m).iter().map(|(_, n)| n.len() as u64).sum::<u64>();
+    let text_raw_size = rva_align(stub_base + stub_len, file_align).max(file_align);
+    let text_vsize = stub_base + stub_len;
     let data_rva = rva_align(text_rva + text_vsize, sec_align);
     let data_raw_size = rva_align(m.data.len() as u64, file_align);
     let data_vsize = m.data.len() as u64 + m.bss_len;
@@ -1186,13 +1370,15 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
 
     // All 8 imported functions are kernel32 APIs; wine 6.0's msvcrt.dll does not implement these
     // forwarding stubs, so they cannot be resolved via msvcrt, hence import directly from kernel32.dll.
-    let (idata, iat_syms, iat_off) = build_idata(idata_rva, true, "kernel32.dll");
+    let plan = import_plan(m);
+    let (idata, iat_syms, iat_off, iat_entries) = build_idata(idata_rva, true, &plan);
     let idata_raw_size = rva_align(idata.len() as u64, file_align).max(file_align);
     let image_size = rva_align(idata_rva + idata.len() as u64, sec_align);
 
     let mut syms = m.syms.clone();
-    for (name, off) in iat_syms.iter() {
-        syms.insert(name.clone(), (SEC_IDATA, *off));
+    for (i, (name, off)) in iat_syms.iter().enumerate() {
+        syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        syms.insert(format!("__imp_{}", name), (SEC_IDATA, *off));
     }
 
     let vaddr = |sec: u8, off: u64| -> u64 {
@@ -1215,8 +1401,10 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let entry_rva = text_rva + eoff;
 
     // merge text/rodata into one section (rodata immediately follows text)
+    let stubs = import_stubs(&iat_syms, stub_base, image_base, text_rva, idata_rva, image_base == 0x400000);
     let mut text = m.text.clone();
     text.extend_from_slice(&m.rodata);
+    text.extend_from_slice(&stubs);
     text.resize(text_raw_size as usize, 0);
     let mut data = m.data.clone();
     if data_raw_size > 0 {
@@ -1316,9 +1504,9 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     // data directories: [1] import, [12] IAT
     let dd = 0x60;
     p32(&mut opt, dd + 8, idata_rva as u32);
-    p32(&mut opt, dd + 12, 20u32);
+    p32(&mut opt, dd + 12, 80u32);
     p32(&mut opt, dd + 12 * 8, (idata_rva + iat_off) as u32);
-    p32(&mut opt, dd + 12 * 8 + 4, (IMPORTS.len() as u32 + 1) * 4);
+    p32(&mut opt, dd + 12 * 8 + 4, (iat_entries as u32) * 4);
     f.extend_from_slice(&opt);
 
     // Section headers
@@ -1921,6 +2109,42 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     }
     let n = names.len();
 
+    // Variables owned by the C library (stdout, errno tables, argv/environ) are
+    // reached through a COPY relocation: the executable owns the storage and the
+    // loader fills it at startup. Functions keep going through the PLT.
+    const COPY_NAMES: [&str; 11] = [
+        "stdin",
+        "stdout",
+        "stderr",
+        "environ",
+        "__environ",
+        "optarg",
+        "optind",
+        "opterr",
+        "optopt",
+        "tzname",
+        "timezone",
+    ];
+    let mut copies: Vec<(usize, u64)> = Vec::new();
+    {
+        let mut off = 0u64;
+        for i in 0..n {
+            if COPY_NAMES.contains(&names[i].as_str()) {
+                copies.push((i, off));
+                off += 8;
+            }
+        }
+    }
+    let copy_total = 8 * copies.len() as u64;
+    let copy_of = |sym: &str| -> Option<u64> {
+        for (i, off) in copies.iter() {
+            if names[*i] == *sym {
+                return Some(*off);
+            }
+        }
+        None
+    };
+
     let (msec, moff) = m
         .sym(entry)
         .ok_or_else(|| format!("entry symbol '{}' not defined", entry))?;
@@ -1961,14 +2185,6 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     dynstr.extend_from_slice(b"libm.so.6\0");
 
     let mut dynsym: Vec<u8> = vec![0u8; 24];
-    for i in 0..n {
-        dynsym.extend_from_slice(&name_off[i].to_le_bytes());
-        dynsym.push(0x12); // st_info: global function
-        dynsym.push(0);
-        dynsym.extend_from_slice(&0u16.to_le_bytes());
-        dynsym.extend_from_slice(&0u64.to_le_bytes());
-        dynsym.extend_from_slice(&0u64.to_le_bytes());
-    }
 
     let nn = n as u64;
     let start_off = align_up(m.text.len() as u64, 16);
@@ -1981,13 +2197,14 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     let dynstr_off = align_up(m.rodata.len() as u64, 8);
     let dynsym_off = align_up(dynstr_off + dynstr.len() as u64, 8);
     let rela_off = dynsym_off + 24 * (nn + 1);
-    let ghash_off = align_up(rela_off + 24 * nn, 8);
+    let jmprel_off = rela_off + 24 * copies.len() as u64;
+    let ghash_off = align_up(jmprel_off + 24 * nn, 8);
     // nbuckets, symoffset, bloom_size, bloom_shift, bloom[1], buckets[n], chains[n]
     let ghash_len = 16 + 8 + 4 * nn + 4 * nn;
     let rodata_len = ghash_off + ghash_len;
 
     let data_va = align_up(rodata_va + rodata_len, 0x1000);
-    let dyn_entries: u64 = 16; // dynpairs below plus the trailing DT_NULL
+    let dyn_entries: u64 = 18; // dynpairs below plus the trailing DT_NULL
     let dyn_bytes = 16 * dyn_entries;
     let dyn_off = align_up(m.data.len() as u64, 8);
     let got_off = dyn_off + dyn_bytes;
@@ -1998,8 +2215,20 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     let tls_mem = tls_va + m.tdata.len() as u64;
     let tls_end_va = tls_mem + m.tbss_len;
     let bss_va = align_up(tls_end_va, 16);
+    let copy_base = align_up(bss_va + m.bss_len, 8);
+    // dynamic symbols (bucket order): functions are imports, copied variables
+    // point at the storage the executable owns.
+    for k in 0..n {
+        let c = copy_of(&seq[k]);
+        dynsym.extend_from_slice(&name_off[k].to_le_bytes());
+        dynsym.push(if c.is_some() { 0x11 } else { 0x12 });
+        dynsym.push(0);
+        dynsym.extend_from_slice(&0u16.to_le_bytes());
+        dynsym.extend_from_slice(&(c.map(|o| copy_base + o).unwrap_or(0u64)).to_le_bytes());
+        dynsym.extend_from_slice(&(if c.is_some() { 8u64 } else { 0u64 }).to_le_bytes());
+    }
     let data_files = tls_va + m.tdata.len() as u64 - data_va;
-    let data_mems = bss_va + m.bss_len - data_va;
+    let data_mems = copy_base + copy_total - data_va;
     let got_va = data_va + got_off;
     let dynamic_va = data_va + dyn_off;
     let plt_va = text_va + plt_off;
@@ -2061,7 +2290,10 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
                 vaddr(ssec, soff)
             }
             None if sym == "__rcc_tls_block_end" => tls_end_va,
-            None => stub_va(sym).ok_or_else(|| format!("undefined symbol '{}'", sym))?,
+            None => match copy_of(sym) {
+                Some(off) => copy_base + off,
+                None => stub_va(sym).ok_or_else(|| format!("undefined symbol '{}'", sym))?,
+            },
         } as i64;
         let p_addr = vaddr(*sec, *off) as i64;
         let o = *off as usize;
@@ -2149,8 +2381,16 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
         text.extend_from_slice(&((plt_va as i64 - (sv as i64 + 16)) as i32).to_le_bytes());
     }
 
-    // .rela.plt: one jump slot per import, symbol index = slot + 1
+    // .rela.dyn: one R_X86_64_COPY entry per imported variable, so the loader
+    // copies the C library object into the slot the executable owns.
     let mut rela: Vec<u8> = Vec::new();
+    for (i, off) in copies.iter() {
+        rela.extend_from_slice(&(copy_base + *off).to_le_bytes());
+        let info: u64 = (((slot[*i] as u64) + 1) << 32) | 5;
+        rela.extend_from_slice(&info.to_le_bytes());
+        rela.extend_from_slice(&0u64.to_le_bytes());
+    }
+    // .rela.plt: one jump slot per import, symbol index = slot + 1
     for i in 0..nn {
         rela.extend_from_slice(&(got_va + 24 + 8 * i).to_le_bytes());
         let info: u64 = ((i + 1) << 32) | 7;
@@ -2207,7 +2447,7 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
     while (data.len() as u64) < dyn_off {
         data.push(0);
     }
-    let dynpairs: [(u64, u64); 15] = [
+    let dynpairs: [(u64, u64); 17] = [
         (1, libc_name_off),                    // DT_NEEDED
         (1, libm_name_off),                    // DT_NEEDED
         (0x6ffffef5, rodata_va + ghash_off),   // DT_GNU_HASH
@@ -2218,7 +2458,9 @@ pub fn write_elf_dynamic(m: &Merged, entry: &str, out: &str) -> Result<(), Strin
         (11, 24),                              // DT_SYMENT
         (2, 24 * nn),                           // DT_PLTRELSZ
         (20, 7),                               // DT_PLTREL
-        (23, rodata_va + rela_off),            // DT_JMPREL
+        (23, rodata_va + jmprel_off),          // DT_JMPREL
+        (7, rodata_va + rela_off),             // DT_RELA
+        (8, 24 * (nn + copies.len() as u64)),   // DT_RELASZ
         (3, got_va),                           // DT_PLTGOT
         (30, 8),                               // DT_FLAGS = DF_BIND_NOW
         (21, 0),                               // DT_DEBUG, filled in by the loader

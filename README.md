@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.11
+ rcc 1.4.12
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.11-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.12-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.11
+rcc --where                             # /usr/lib/rcc/1.4.12
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.11/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.11/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.11/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.11\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.11\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.12/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.12/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.12/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.12\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.12\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -271,6 +271,26 @@ first, removes machine-wide leftovers when the shell is elevated, and deletes
 the version folders of older installs. Upgrading therefore can no longer leave
 `where rcc` pointing at an abandoned 1.4.4. Regression case t110 checks that
 `-v` and `--version` agree, including with an input file on the command line.
+
+1.4.12 came out of an audit that used three things as the test bench: a real
+graphical window, floating point arithmetic, and the C library. The biggest
+find was on the Linux dynamic target: every program that touched `stdout` or
+`stderr` crashed inside libc, because the executable imported those data symbols
+without a `R_X86_64_COPY` relocation, so the loader never filled the eight bytes
+the program read. The ELF writer now allocates a slot in bss for every imported
+data object (`stdin`, `stdout`, `stderr`, `environ`, `optarg`, `optind`,
+`opterr`, `optopt`, `tzname`, `timezone`), emits `DT_RELA`/`DT_RELASZ` with the
+COPY entries, and marks those symbols `STB_GLOBAL|STT_OBJECT`. The Windows side
+gained the same class of fixes: `argc`/`argv` are actually built from
+`GetCommandLineA`, `fprintf` has a real Win64 vararg stub instead of an empty
+body, `long` is 4 bytes wide in the runtime so `time_t`, `ldiv_t` and `timespec`
+stop overlapping, and calling a function with an incompatible pointer argument
+is a diagnosable error (`E0306`) instead of silent memory corruption.
+`div`/`ldiv`/`lldiv` and `strtof`/`strtold` are now inline C over `strtod`, so a
+struct return and a `long double` return no longer have to cross an ABI the two
+sides disagree about, and unary minus on floating point flips the sign bit
+instead of computing `0 - x`, which used to turn `-0.0` into `+0.0`. The
+regression suite runs 116 cases, all passing.
 
 ## Kernel compatibility (3.x)
 

@@ -50,6 +50,12 @@ pub fn split(raw: &str) -> (usize, String) {
 
 fn code_of(msg: &str) -> (&'static str, &'static str) {
     let m = msg;
+    if m.contains("incompatible pointer types") {
+        return (
+            "E0306",
+            "a pointer is passed to a parameter whose pointee has a different width",
+        );
+    }
     if m.contains("undefined identifier") {
         return ("E0101", "a name is used that is not declared in this scope");
     }
@@ -183,6 +189,14 @@ pub fn explain(code: &str) -> Option<&'static str> {
              so their initializers must be constant expressions."
         }
         "E0303" => "Array sizes must be positive constants, or a runtime expression for a VLA.",
+        "E0306" => {
+            "The pointer and the parameter agree on being pointers, but the objects\n\
+             they point at have different sizes, so the callee would read or write\n\
+             past the object. This happens most often on Windows, where `long` is\n\
+             32 bits while `time_t` and `size_t` are 64: declare the variable with\n\
+             the exact type the prototype names (for example `time_t`), or add an\n\
+             explicit cast when the mismatch is intended."
+        }
         "E0400" => {
             "The construct is valid C but this backend does not implement it yet.\n\
              Choose another target with --target, or restructure the code."

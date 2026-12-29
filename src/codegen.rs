@@ -1640,9 +1640,9 @@ impl Codegen {
                 if n.ty.is_float() || e.ty.is_float() {
                     match op {
                         UnOp::Neg => {
-                            self.w("  xorpd %xmm1, %xmm1");
-                            self.w("  subsd %xmm0, %xmm1");
-                            self.w("  movsd %xmm1, %xmm0");
+                            self.w("  movabs $0x8000000000000000, %rax");
+                            self.w("  movq %rax, %xmm1");
+                            self.w("  xorpd %xmm1, %xmm0");
                         }
                         UnOp::Not => {
                             self.w("  xorpd %xmm1, %xmm1");

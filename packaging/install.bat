@@ -34,7 +34,7 @@ if not defined INCSRC if exist "%HERE%..\include"    set "INCSRC=%HERE%..\includ
 rem ---- install directory: a system location users do not browse ----
 rem ProgramData is hidden by default, and the versioned subfolder means an
 rem upgrade never overwrites a working install.
-set "RCCVER=1.4.11"
+set "RCCVER=1.4.12"
 set "DEST=C:\ProgramData\rcc\%RCCVER%"
 rem no admin rights? fall back to the per-user profile
 if not exist "C:\ProgramData" set "DEST=%LOCALAPPDATA%\rcc\%RCCVER%"

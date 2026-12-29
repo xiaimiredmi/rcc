@@ -1050,15 +1050,27 @@ fn win32_thunk(e: &mut X86, wrapper: &str, imp: &str, k: usize) {
 pub fn crt_win32() -> Result<Object, String> {
     let mut e = X86::new();
 
-    // mainCRTStartup: call main, flush stdout, ExitProcess(exit code)
+    // mainCRTStartup: split the command line, call main(argc, argv), flush
+    // stdout, ExitProcess(exit code)
     e.label("mainCRTStartup");
     e.global("mainCRTStartup");
+    e.call_ind("__imp_GetCommandLineA");
+    e.push(EAX);
+    e.call("__rcc_build_args");
+    e.add_ri(ESP, 4);
+    e.addr_of(EAX, "__rcc_argv");
+    e.load(EAX, EAX, 0, 4);
+    e.push(EAX);
+    e.addr_of(EAX, "__rcc_argc");
+    e.load(EAX, EAX, 0, 4);
+    e.push(EAX);
     e.call("main");
+    e.add_ri(ESP, 8);
     e.push(EAX);
     e.call("__rcc_flush");
     e.pop(EAX);
     e.push(EAX);
-    e.call_ind("ExitProcess");
+    e.call_ind("__imp_ExitProcess");
     e.label(".L.win32_hang");
     e.jmp(".L.win32_hang");
 
@@ -1073,7 +1085,7 @@ pub fn crt_win32() -> Result<Object, String> {
     e.add_ri(ESP, 4);
     e.load(EAX, EBP, 8, 4);
     e.push(EAX);
-    e.call_ind("ExitProcess");
+    e.call_ind("__imp_ExitProcess");
     e.label(".L.win32_exit_hang");
     e.jmp(".L.win32_exit_hang");
 
@@ -1155,15 +1167,15 @@ pub fn crt_win32() -> Result<Object, String> {
     e.ret();
 
     // stdcall adapter: the LIBC side calls by cdecl, and the imported functions clean up by stdcall
-    win32_thunk(&mut e, "__rcc_GetStdHandle", "GetStdHandle", 1);
-    win32_thunk(&mut e, "__rcc_WriteFile", "WriteFile", 5);
-    win32_thunk(&mut e, "__rcc_ReadFile", "ReadFile", 5);
-    win32_thunk(&mut e, "__rcc_CreateFileA", "CreateFileA", 7);
-    win32_thunk(&mut e, "__rcc_CloseHandle", "CloseHandle", 1);
-    win32_thunk(&mut e, "__rcc_FlushFileBuffers", "FlushFileBuffers", 1);
-    win32_thunk(&mut e, "__rcc_Sleep", "Sleep", 1);
-    win32_thunk(&mut e, "__rcc_DeleteFileA", "DeleteFileA", 1);
-    win32_thunk(&mut e, "__rcc_MoveFileA", "MoveFileA", 2);
+    win32_thunk(&mut e, "__rcc_GetStdHandle", "__imp_GetStdHandle", 1);
+    win32_thunk(&mut e, "__rcc_WriteFile", "__imp_WriteFile", 5);
+    win32_thunk(&mut e, "__rcc_ReadFile", "__imp_ReadFile", 5);
+    win32_thunk(&mut e, "__rcc_CreateFileA", "__imp_CreateFileA", 7);
+    win32_thunk(&mut e, "__rcc_CloseHandle", "__imp_CloseHandle", 1);
+    win32_thunk(&mut e, "__rcc_FlushFileBuffers", "__imp_FlushFileBuffers", 1);
+    win32_thunk(&mut e, "__rcc_Sleep", "__imp_Sleep", 1);
+    win32_thunk(&mut e, "__rcc_DeleteFileA", "__imp_DeleteFileA", 1);
+    win32_thunk(&mut e, "__rcc_MoveFileA", "__imp_MoveFileA", 2);
 
     // __rcc_vla(n): reserve n bytes of stack, return the new stack pointer
     e.label("__rcc_vla");

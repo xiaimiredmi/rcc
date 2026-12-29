@@ -190,7 +190,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) 
     }
 }
 
-const VERSION: &str = "1.4.11";
+const VERSION: &str = "1.4.12";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -640,8 +640,17 @@ fn main() {
 }
 
 fn first_source(args: &[String]) -> Option<String> {
+    let mut skip_next = false;
     for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if a.starts_with('-') {
+            // -I dir / -o out / --target=... take a value that is not source
+            if matches!(a.as_str(), "-I" | "-o" | "-D" | "-l" | "-L" | "-include") {
+                skip_next = true;
+            }
             continue;
         }
         let lower = a.to_ascii_lowercase();

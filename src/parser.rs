@@ -631,6 +631,37 @@ impl Parser {
         self.label_count
     }
 
+    /// Flag the argument mismatch that silently corrupts memory: a pointer
+    /// whose pointee width differs from the parameter's, for example `long *`
+    /// passed where a 64-bit `time_t *` is declared on Windows.
+    fn check_call_args(&mut self, name: &str, f: &FuncTy, args: &[Node]) -> Result<(), String> {
+        let mut i = 0;
+        while i < args.len() && i < f.params.len() {
+            let want = f.params[i].decay();
+            let got = args[i].ty.decay();
+            if let (Ty::Ptr(a), Ty::Ptr(b)) = (&want, &got) {
+                if !matches!(**a, Ty::Void)
+                    && !matches!(**b, Ty::Void)
+                    && size_of(a) != size_of(b)
+                {
+                    let who = if name.is_empty() {
+                        format!("argument {}", i + 1)
+                    } else {
+                        format!("argument {} of '{}'", i + 1, name)
+                    };
+                    return Err(self.err(&format!(
+                        "incompatible pointer types: {} is '{}', but '{}' is expected",
+                        who,
+                        got.describe(),
+                        want.describe()
+                    )));
+                }
+            }
+            i = i + 1;
+        }
+        Ok(())
+    }
+
     fn intern_string(&mut self, bytes: Vec<u8>) -> String {
         let label = format!(".L.str.{}", self.str_count);
         self.str_count += 1;
@@ -3191,6 +3222,11 @@ impl Parser {
                         }
                         self.expect(")")?;
                     }
+                    let callee_name = match &n.kind {
+                        NodeKind::Global(s) | NodeKind::FuncAddr(s) => s.clone(),
+                        _ => String::new(),
+                    };
+                    self.check_call_args(&callee_name, &f, &args)?;
                     n = Node {
                         kind: NodeKind::CallInd {
                             callee: Box::new(n),
@@ -3482,6 +3518,9 @@ impl Parser {
                             }
                         }
                     }
+                }
+                if let Some(Ty::Func(ft)) = self.global_map.get(&name).cloned() {
+                    self.check_call_args(&name, &ft, &args)?;
                 }
                 let (ret, variadic) = match self.global_map.get(&name).cloned() {
                     Some(Ty::Func(f)) => (f.ret.clone(), f.variadic),
