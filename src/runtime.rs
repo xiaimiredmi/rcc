@@ -3674,6 +3674,51 @@ int isgraph(int c) {
     return c > 32 && c < 127;
 }
 
+int isalpha(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+int isdigit(int c) {
+    return c >= '0' && c <= '9';
+}
+
+int isalnum(int c) {
+    return isalpha(c) || isdigit(c);
+}
+
+int isspace(int c) {
+    if (c == ' ' || c == '\t') return 1;
+    if (c == '\n' || c == '\v') return 1;
+    return c == '\f' || c == '\r';
+}
+
+int isupper(int c) {
+    return c >= 'A' && c <= 'Z';
+}
+
+int islower(int c) {
+    return c >= 'a' && c <= 'z';
+}
+
+int isprint(int c) {
+    return c >= 32 && c < 127;
+}
+
+int ispunct(int c) {
+    if (isgraph(c) == 0) return 0;
+    return isalnum(c) == 0;
+}
+
+int toupper(int c) {
+    if (c >= 'a' && c <= 'z') return c - 32;
+    return c;
+}
+
+int tolower(int c) {
+    if (c >= 'A' && c <= 'Z') return c + 32;
+    return c;
+}
+
 /* ------------------------------------------------------------------ */
 /* time.h: calendar arithmetic in UTC                                 */
 /* ------------------------------------------------------------------ */

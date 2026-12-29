@@ -190,7 +190,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) 
     }
 }
 
-const VERSION: &str = "1.4.12";
+const VERSION: &str = "1.4.13";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
