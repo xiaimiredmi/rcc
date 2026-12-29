@@ -11,6 +11,7 @@ use std::rc::Rc;
 struct DeclAttr {
     is_typedef: bool,
     is_static: bool,
+    is_inline: bool,
     is_extern: bool,
     is_auto: bool,
     is_constexpr: bool,
@@ -724,6 +725,10 @@ impl Parser {
                     attr.is_typedef = true;
                     self.next();
                 }
+                "inline" | "__inline" | "__inline__" | "__forceinline" => {
+                    attr.is_inline = true;
+                    self.next();
+                }
                 "static" => {
                     attr.is_static = true;
                     self.next();
@@ -1388,7 +1393,7 @@ impl Parser {
                         if attr.nodiscard && !self.nodiscard_names.contains(&name) {
                             self.nodiscard_names.push(name.clone());
                         }
-                        self.func_def(name, f, attr.is_static)?;
+                        self.func_def(name, f, attr.is_static, attr.is_inline)?;
                         break;
                     }
                     self.global_map.insert(name, ty);
@@ -1719,6 +1724,7 @@ impl Parser {
         name: String,
         f: Rc<FuncTy>,
         is_static: bool,
+        is_inline: bool,
     ) -> Result<(), String> {
         self.scopes.clear();
         self.static_scopes.clear();
@@ -1796,6 +1802,7 @@ impl Parser {
             ret_slot,
             body,
             is_static,
+            is_inline,
             line: body_line,
         });
         Ok(())

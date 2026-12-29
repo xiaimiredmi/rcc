@@ -63,6 +63,7 @@ struct Opts {
     /// -static: link the built-in C runtime and write a self-contained executable
     /// instead of the default dynamically linked ELF
     static_link: bool,
+    host_headers: bool,
     verbose: bool,
     freestanding: bool,
     abi: Abi,
@@ -94,6 +95,7 @@ impl Default for Opts {
             link_args: Vec::new(),
             nostdlib: false,
             static_link: false,
+            host_headers: false,
             verbose: false,
             freestanding: false,
             abi: default_abi(),
@@ -131,7 +133,7 @@ fn warn_active(o: &Opts, name: &str) -> bool {
 /// Seed the predefined macros every translation unit sees. Values follow what
 /// gcc reports for the matching target and `--std` level; macros we cannot
 /// truthfully claim (e.g. `__STDC_IEC_559__`) are intentionally NOT defined.
-fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) {
+fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, host: bool) {
     pp.define("__STDC__", "1");
     pp.define("__STDC_VERSION__", &std_ver.to_string());
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
@@ -179,9 +181,17 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) 
         Abi::Win64 => {
             pp.define("_WIN32", "1");
             pp.define("_WIN64", "1");
+            if host { pp.define("_M_X64", "100"); }
+            if host { pp.define("_M_AMD64", "100"); }
+            if host { pp.define("_MSC_VER", "1944"); }
+            if host { pp.define("_MSC_FULL_VER", "194435207"); }
+            if host { pp.define("_MSC_BUILD", "0"); }
+            if host { pp.define("_MSC_EXTENSIONS", "1"); }
         }
         Abi::Win32 => {
             pp.define("_WIN32", "1");
+            if host { pp.define("_M_IX86", "600"); }
+            if host { pp.define("_MSC_VER", "1944"); }
         }
         Abi::Darwin | Abi::DarwinA64 => {
             pp.define("__APPLE__", "1");
@@ -190,7 +200,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool) 
     }
 }
 
-const VERSION: &str = "1.4.13";
+const VERSION: &str = "1.4.14";
 const BUILD_ID: &str = "2026-12-29";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -876,6 +886,8 @@ fn run(args: &[String]) -> Result<(), String> {
             o.verbose = true;
         } else if a == "--use-cc" || a == "--external" || a == "-fexternal" {
             o.internal = false;
+        } else if a == "--host-headers" {
+            o.host_headers = true;
         } else if a == "--internal" {
             o.internal = true;
         } else if a == "-v" || a == "--version" || a == "-version" {
@@ -952,7 +964,9 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let mut include_dirs = o.include_dirs.clone();
     let sys_inc = sys_include_dir();
-    include_dirs.push(sys_inc.clone());
+    if !o.host_headers {
+        include_dirs.push(sys_inc.clone());
+    }
     // The host's own header trees come last, so rcc's headers always win and a
     // missing header can still be satisfied by an SDK that happens to be there.
     for d in system_include_dirs(o.abi) {
@@ -992,7 +1006,7 @@ fn run(args: &[String]) -> Result<(), String> {
             c_count += 1;
 
             let mut pp = Preprocessor::new(include_dirs.clone());
-            predefine(&mut pp, o.abi, o.std_ver, o.freestanding);
+            predefine(&mut pp, o.abi, o.std_ver, o.freestanding, o.host_headers);
             for d in &o.defines {
                 let (name, val) = match d.split_once('=') {
                     Some((n, v)) => (n.to_string(), v.to_string()),
@@ -1018,7 +1032,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 eprintln!("warning: {}", w);
             }
-            let tokens = tokens;
+            let tokens = if o.host_headers {
+                lexer::host_normalize(tokens)
+            } else {
+                tokens
+            };
 
             if o.deps != DepsMode::None {
                 let target = o

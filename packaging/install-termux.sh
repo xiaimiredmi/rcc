@@ -37,7 +37,7 @@ echo "arch    : $ARCH  ->  $BIN"
 # ---- target directories: versioned library dir + a link on PATH ----
 RCCVER=$(cat "$HERE/VERSION" 2>/dev/null | tr -d '\r\n')
 [ -n "$RCCVER" ] || RCCVER=$(sed -n 's/^const VERSION: &str = "\(.*\)";/\1/p' "$HERE/../src/main.rs" 2>/dev/null)
-[ -n "$RCCVER" ] || RCCVER=1.4.13
+[ -n "$RCCVER" ] || RCCVER=1.4.14
 
 if [ -n "$RCC_HOME" ]; then
     DEST="$RCC_HOME"

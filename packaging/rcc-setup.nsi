@@ -7,13 +7,13 @@ Unicode true
 !include "StrFunc.nsh"
 
 !define APPNAME "rcc"
-!define APPVERSION "1.4.13"
+!define APPVERSION "1.4.14"
 !define PUBLISHER "rcc"
 
 ; Output name and the exe that goes in. build-setup.sh passes both so the same
 ; script yields the x64 and the win32 installer.
 !ifndef OUTFILE
-!define OUTFILE "rcc-1.4.13-windows-x64-setup.exe"
+!define OUTFILE "rcc-1.4.14-windows-x64-setup.exe"
 !endif
 !ifndef EXEFILE
 !define EXEFILE "rcc.exe"

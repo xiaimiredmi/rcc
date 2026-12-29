@@ -385,7 +385,7 @@ impl Codegen {
         // inline bodies are neither codegen'd nor warned about.
         let mut reachable: HashSet<String> = HashSet::new();
         for f in &prog.funcs {
-            if !f.is_static {
+            if !f.is_static && !f.is_inline {
                 reachable.insert(f.name.clone());
             }
         }

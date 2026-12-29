@@ -420,3 +420,115 @@ pub fn tokenize(input: &str, file: &str) -> Result<Vec<Token>, String> {
     toks.push(Token::eof(line));
     Ok(toks)
 }
+
+fn split_args(toks: &[Token], open: usize) -> Option<(Vec<Vec<Token>>, usize)> {
+    let mut depth = 0i32;
+    let mut cur: Vec<Token> = Vec::new();
+    let mut out: Vec<Vec<Token>> = Vec::new();
+    let mut j = open;
+    while j < toks.len() {
+        let tk = &toks[j];
+        if tk.is("(") || tk.is("[") || tk.is("{") {
+            depth += 1;
+            if depth > 1 {
+                cur.push(tk.clone());
+            }
+        } else if tk.is(")") || tk.is("]") || tk.is("}") {
+            depth -= 1;
+            if depth == 0 {
+                out.push(cur);
+                return Some((out, j + 1));
+            }
+            cur.push(tk.clone());
+        } else if tk.is(",") && depth == 1 {
+            out.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(tk.clone());
+        }
+        j += 1;
+    }
+    None
+}
+
+pub fn host_normalize(toks: Vec<Token>) -> Vec<Token> {
+    fn skip_group(toks: &[Token], mut j: usize) -> usize {
+        if j < toks.len() && toks[j].is("(") {
+            let mut depth = 0i32;
+            while j < toks.len() {
+                if toks[j].is("(") {
+                    depth += 1;
+                } else if toks[j].is(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j + 1;
+                    }
+                }
+                j += 1;
+            }
+        }
+        j
+    }
+    fn renamed(t: &Token, to: &str) -> Token {
+        let mut c = t.clone();
+        c.text = to.to_string();
+        c
+    }
+    let mut out: Vec<Token> = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+    while i < toks.len() {
+        let t = &toks[i];
+        i += 1;
+        if t.kind != TokKind::Ident {
+            out.push(t.clone());
+            continue;
+        }
+        if t.text == "__va_start" && i < toks.len() && toks[i].is("(") {
+            if let Some((args, next)) = split_args(&toks, i) {
+                let call = args.len() == 2 && args[0].first().map(|a| a.is("&")).unwrap_or(false);
+                if call {
+                    for s in ["(", "*", "(", "char", "*", "*", ")"] {
+                        out.push(renamed(t, s));
+                    }
+                    for a in &args[0] {
+                        out.push(a.clone());
+                    }
+                    for s in ["=", "(", "char", "*", ")"] {
+                        out.push(renamed(t, s));
+                    }
+                    for a in &args[1] {
+                        out.push(a.clone());
+                    }
+                    out.push(renamed(t, "+"));
+                    let mut num = t.clone();
+                    num.kind = TokKind::Num;
+                    num.text = "8".to_string();
+                    num.val = 8;
+                    out.push(num);
+                    out.push(renamed(t, ")"));
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        match t.text.as_str() {            "__cdecl" | "_cdecl" | "__stdcall" | "_stdcall" | "__fastcall" | "__thiscall"
+            | "__vectorcall" | "__w64" | "__unaligned" | "__ptr32" | "__ptr64" | "__sptr"
+            | "__uptr" | "__clrcall" | "__based" | "__far" | "__near" => {}
+            "__forceinline" | "__inline" | "__inline__" => out.push(renamed(t, "inline")),
+            "__restrict" | "__restrict__" => out.push(renamed(t, "restrict")),
+            "__declspec" | "__pragma" | "__attribute__" | "__attribute" | "_Pragma"
+            | "__assume" => {
+                i = skip_group(&toks, i);
+            }
+            "__int8" => out.push(renamed(t, "char")),
+            "__int16" => out.push(renamed(t, "short")),
+            "__int32" => out.push(renamed(t, "int")),
+            "__int64" => {
+                out.push(renamed(t, "long"));
+                out.push(renamed(t, "long"));
+            }
+            _ => out.push(t.clone()),
+        }
+    }
+    out
+}

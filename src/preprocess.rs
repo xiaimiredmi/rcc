@@ -412,12 +412,19 @@ impl Preprocessor {
                         let first = line.first().map(|t| t.text.as_str());
                         match first {
                             Some("pack") => {
-                                return Err(
-                                    "unsupported: #pragma pack is not implemented (use __attribute__((packed)))"
-                                        .to_string(),
-                                )
-                            }
-                            Some("message") => {
+    let val: Option<i64> = line
+        .iter()
+        .find(|t| t.kind == TokKind::Num)
+        .map(|t| t.val);
+    if let Some(n) = val {
+        if n != 0 && n < 8 {
+            return Err(format!(
+                "unsupported: #pragma pack is not implemented for pack({}) (use __attribute__((packed)))",
+                n
+            ));
+        }
+    }
+}Some("message") => {
                                 let msg: String = line
                                     .iter()
                                     .skip(1)
