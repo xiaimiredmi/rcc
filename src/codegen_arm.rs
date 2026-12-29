@@ -310,6 +310,44 @@ impl CodegenArm {
             self.e.sub_imm(SP, SP, frame as u32);
         }
 
+        // AAPCS32: a variadic function keeps r0..r3 and d0..d7 in its frame and
+        // records where the unnamed arguments continue.
+        if f.variadic {
+            let sret0 = f.ret.is_aggregate() as usize;
+            let mut ntypes: Vec<Ty> = Vec::new();
+            if sret0 == 1 {
+                ntypes.push(Ty::Ptr(Box::new(Ty::Void)));
+            }
+            ntypes.extend(f.params.iter().map(|p| p.1.clone()));
+            let nlocs = plan_args(Abi::Arm7, &ntypes, false);
+            let mut gp_named = 0u32;
+            let mut fp_named = 0u32;
+            for l in nlocs.iter() {
+                match l {
+                    ArgLoc::Gp(_) => gp_named += 1,
+                    ArgLoc::Fp(_) => fp_named += 1,
+                    ArgLoc::Stack(_) => {}
+                }
+            }
+            self.e.local_addr(R9, f.va_slot);
+            for k in 0..4u32 {
+                self.e.str_ri(k, R9, 24 + 4 * k);
+            }
+            for k in 0..8u32 {
+                self.e.vstr_f64(k, R9, 40 + 8 * k);
+            }
+            self.e.add_imm(R12, R9, 24 + 4 * gp_named);
+            self.e.str_ri(R12, R9, 0);
+            self.e.add_imm(R12, R9, 40);
+            self.e.str_ri(R12, R9, 4);
+            self.e.add_imm(R12, R9, 40 + 8 * fp_named);
+            self.e.str_ri(R12, R9, 8);
+            self.e.add_imm(R12, R9, 104);
+            self.e.str_ri(R12, R9, 12);
+            self.e.add_imm(R12, R11, 8);
+            self.e.str_ri(R12, R9, 16);
+        }
+
         let sret = f.ret.is_aggregate() as usize;
         let mut ptypes: Vec<Ty> = Vec::new();
         if sret == 1 {

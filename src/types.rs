@@ -70,7 +70,7 @@ impl Abi {
     pub fn stack_arg_off_k(&self, k: usize) -> i64 {
         match self {
             Abi::SysV | Abi::Darwin => 16 + (k as i64) * 8,
-            Abi::Win64 => 64 + (k as i64) * 8,
+            Abi::Win64 => 48 + (k as i64) * 8,
             Abi::A64 | Abi::DarwinA64 => 16 + (k as i64) * 8,
             Abi::Arm7 | Abi::I386 | Abi::Win32 => 8 + (k as i64) * 4,
         }

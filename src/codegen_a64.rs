@@ -265,6 +265,45 @@ impl CodegenA64 {
             self.e.sub_sp_imm(frame as u64);
         }
 
+        // AAPCS64: a variadic function spills the eight integer and eight
+        // floating argument registers into the frame and publishes the
+        // descriptor that `va_start` copies out.
+        if f.variadic {
+            let sret0 = f.ret.is_aggregate() as usize;
+            let mut ntypes: Vec<Ty> = Vec::new();
+            if sret0 == 1 {
+                ntypes.push(Ty::Ptr(Box::new(Ty::Void)));
+            }
+            ntypes.extend(f.params.iter().map(|p| p.1.clone()));
+            let nlocs = plan_args(Abi::A64, &ntypes, false);
+            let mut gp_named = 0i64;
+            let mut fp_named = 0i64;
+            for l in nlocs.iter() {
+                match l {
+                    ArgLoc::Gp(_) => gp_named += 1,
+                    ArgLoc::Fp(_) => fp_named += 1,
+                    ArgLoc::Stack(_) => {}
+                }
+            }
+            self.e.local_addr(X9, f.va_slot);
+            for k in 0..8u32 {
+                self.e.str_x(k, X9, 32 + k * 8);
+            }
+            for k in 0..8u32 {
+                self.e.str_d(k, X9, 96 + 16 * k);
+            }
+            self.e.add_imm(X10, X29, 16);
+            self.e.str_x(X10, X9, 0);
+            self.e.add_imm(X10, X9, 96);
+            self.e.str_x(X10, X9, 8);
+            self.e.add_imm(X10, X9, 224);
+            self.e.str_x(X10, X9, 16);
+            self.e.mov_imm(X10, 8 * gp_named - 64);
+            self.e.str_w(X10, X9, 24);
+            self.e.mov_imm(X10, 16 * fp_named - 128);
+            self.e.str_w(X10, X9, 28);
+        }
+
         // Register arguments land in stack slots: integers use x0..x7, floats use d0..d7, each with its own index sequence.
         let sret = f.ret.is_aggregate() as usize;
         let mut ptypes: Vec<Ty> = Vec::new();

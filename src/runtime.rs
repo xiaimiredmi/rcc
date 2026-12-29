@@ -493,6 +493,14 @@ __rcc_DeleteFileA:
 __rcc_MoveFileA:
   jmp *__imp_MoveFileA(%rip)
 
+.globl __rcc_SetFilePointer
+__rcc_SetFilePointer:
+  jmp *__imp_SetFilePointer(%rip)
+
+.globl __rcc_GetLastError
+__rcc_GetLastError:
+  jmp *__imp_GetLastError(%rip)
+
 .globl __sys_write
 __sys_write:
   push %rbp
@@ -722,9 +730,164 @@ fscanf:
   call __rcc_vscan
   leave
   ret
-"#;
 
-/// Minimal C library, compiled by rcc itself
+# A va_list on Win64 is a flat walk over eight-byte slots. Pointing the
+# formatter at it makes the v* entry points work without another copy: the
+# first four slots double as the register home area and the rest is the stack.
+.globl vprintf
+vprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $16, %rsp
+  mov %rdx, -8(%rbp)
+  movsd (%rdx), %xmm0
+  movsd 8(%rdx), %xmm1
+  movsd 16(%rdx), %xmm2
+  movsd 24(%rdx), %xmm3
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  mov %rdx, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%rdx), %rax
+  mov %rax, __rcc_stk(%rip)
+  call __rcc_vprintf2
+  leave
+  ret
+
+.globl vfprintf
+vfprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $16, %rsp
+  mov %r8, -8(%rbp)
+  movsd (%r8), %xmm0
+  movsd 8(%r8), %xmm1
+  movsd 16(%r8), %xmm2
+  movsd 24(%r8), %xmm3
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  mov %r8, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%r8), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov (%rcx), %rcx
+  call __rcc_vfprintf2
+  leave
+  ret
+
+.globl vsprintf
+vsprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $32, %rsp
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -24(%rbp)
+  movsd (%r8), %xmm0
+  movsd 8(%r8), %xmm1
+  movsd 16(%r8), %xmm2
+  movsd 24(%r8), %xmm3
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  mov %r8, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%r8), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -8(%rbp), %rcx
+  mov $2000000000, %edx
+  mov -16(%rbp), %r8
+  call __rcc_format2
+  leave
+  ret
+
+.globl vsnprintf
+vsnprintf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $32, %rsp
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, -24(%rbp)
+  mov %r9, -32(%rbp)
+  movsd (%r9), %xmm0
+  movsd 8(%r9), %xmm1
+  movsd 16(%r9), %xmm2
+  movsd 24(%r9), %xmm3
+  lea __rcc_fregs(%rip), %rax
+  movsd %xmm0, (%rax)
+  movsd %xmm1, 8(%rax)
+  movsd %xmm2, 16(%rax)
+  movsd %xmm3, 24(%rax)
+  mov %r9, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%r9), %rax
+  mov %rax, __rcc_stk(%rip)
+  mov -8(%rbp), %rcx
+  mov -16(%rbp), %edx
+  mov -24(%rbp), %r8
+  call __rcc_format2
+  leave
+  ret
+
+.globl vsscanf
+vsscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $16, %rsp
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%r8), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $1, __rcc_scan_mode(%rip)
+  mov -8(%rbp), %rax
+  mov %rax, __rcc_scan_src(%rip)
+  mov -16(%rbp), %rcx
+  call __rcc_vscan
+  leave
+  ret
+
+.globl vfscanf
+vfscanf:
+  push %rbp
+  mov %rsp, %rbp
+  sub $16, %rsp
+  mov %rcx, -8(%rbp)
+  mov %rdx, -16(%rbp)
+  mov %r8, __rcc_regs(%rip)
+  movl $4, __rcc_nreg(%rip)
+  movl $0, __rcc_rbase(%rip)
+  movl $0, __rcc_fi0(%rip)
+  lea 32(%r8), %rax
+  mov %rax, __rcc_stk(%rip)
+  movl $2, __rcc_scan_mode(%rip)
+  mov -8(%rbp), %rax
+  mov %rax, __rcc_scan_src(%rip)
+  mov -16(%rbp), %rcx
+  call __rcc_vscan
+  leave
+  ret
+"#;
 const LIBC: &str = r#"
 typedef struct _RCC_FILE FILE;
 int __sys_write(int fd, char *buf, long n);
@@ -747,6 +910,8 @@ void _exit(int code);
 void __rcc_divzero(void);
 int __rcc_format2(char *buf, int cap, char *fmt);
 int __rcc_vprintf2(char *fmt);
+long __rcc_stdout_fd = 1;
+static long __rcc_write_fd(long fd, char *buf, long n);
 long *__rcc_regs;
 int __rcc_nreg;
 int __rcc_rbase;
@@ -1658,8 +1823,16 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
         } else if (conv == 'X') {
             pos = __fmt_hex(buf, cap, pos, v, 1, w, lj, zf, alt);
         } else if (conv == 'p') {
-            pos = __puts2(buf, cap, pos, "0x");
-            pos = __fmt_hex(buf, cap, pos, v, 0, 0, 0, 0, 0);
+#if defined(__RCC_WIN__)
+            pos = __fmt_hex(buf, cap, pos, v, 1, 16, 0, 1, 0);
+#else
+            if (v == 0) {
+                pos = __puts2(buf, cap, pos, "(nil)");
+            } else {
+                pos = __puts2(buf, cap, pos, "0x");
+                pos = __fmt_hex(buf, cap, pos, v, 0, 0, 0, 0, 0);
+            }
+#endif
         } else if (conv == 'o') {
             pos = __fmt_oct(buf, cap, pos, v, w, lj, alt);
         } else if (conv == 'c') {
@@ -1691,21 +1864,21 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
 int __rcc_vprintf2(char *fmt) {
     int n = __rcc_format2(__rcc_outbuf, 8192, fmt);
     if (n > 8191) n = 8191;
-    __sys_write(1, __rcc_outbuf, n);
+    __rcc_write_fd(__rcc_stdout_fd, __rcc_outbuf, n);
     return n;
 }
 
 int putchar(int c) {
     char b[8];
     b[0] = (char)c;
-    __sys_write(1, b, 1);
+    __rcc_write_fd(__rcc_stdout_fd, b, 1);
     return c;
 }
 
 int puts(char *s) {
     long n = __sl(s);
-    __sys_write(1, s, n);
-    __sys_write(1, "\n", 1);
+    __rcc_write_fd(__rcc_stdout_fd, s, n);
+    __rcc_write_fd(__rcc_stdout_fd, "\n", 1);
     return 0;
 }
 
@@ -2649,11 +2822,13 @@ void abort(void) {
 #ifdef __RCC_WIN__
 long __rcc_CreateFileA(char *name, long access, long share, long sa, long disp, long attr, long tmpl);
 int __rcc_CloseHandle(long h);
-int __rcc_WriteFile(long h, char *buf, long n, long *written, long ov);
-int __rcc_ReadFile(long h, char *buf, long n, long *got, long ov);
+int __rcc_WriteFile(long h, char *buf, long n, int *written, long ov);
+int __rcc_ReadFile(long h, char *buf, long n, int *got, long ov);
 long __rcc_GetStdHandle(long which);
 long __rcc_DeleteFileA(char *name);
 long __rcc_MoveFileA(char *old, char *newp);
+long __rcc_SetFilePointer(long h, long dist, long *high, long method);
+long __rcc_GetLastError(void);
 #else
 long __sys_open(char *path, int flags);
 long __sys_close(long fd);
@@ -2666,10 +2841,11 @@ long __sys_rename(char *old, char *newp);
 struct _RCC_FILE {
     long fd;
     int eof;
+    int err;
 };
 
 static struct _RCC_FILE __rcc_files[16];
-static int __rcc_file_next;
+static int __rcc_file_used[16];
 
 static struct _RCC_FILE __rcc_file_stdin = {0, 0};
 static struct _RCC_FILE __rcc_file_stdout = {1, 0};
@@ -2683,6 +2859,7 @@ FILE *stderr;
  * time instead of with static initialisers. Every stdio entry point calls this
  * before it touches a FILE pointer, and _start calls it once before main. */
 static int __rcc_stdio_ready;
+static int __rcc_errno;
 void __rcc_stdio_setup(void) {
     if (__rcc_stdio_ready != 0) return;
     __rcc_stdio_ready = 1;
@@ -2691,30 +2868,52 @@ void __rcc_stdio_setup(void) {
     stderr = &__rcc_file_stderr;
 }
 
+/* Windows headers spell the standard streams as __acrt_iob_func(n); returning
+ * rcc's own FILE objects keeps the whole stdio path on one FILE layout. */
+void *__acrt_iob_func(int idx) {
+    if (idx == 0) return (void *)stdin;
+    if (idx == 1) return (void *)stdout;
+    if (idx == 2) return (void *)stderr;
+    return (void *)0;
+}
+
 /* open a file: m = 0 read-only / 1 write (truncate) / 2 append */
 static long __rcc_open(char *path, int m) {
 #ifdef __RCC_WIN__
     long access = 0x80000000;
     long disp = 3;
+    long h;
     if (m != 0) access = 0xC0000000;
     if (m == 1) disp = 2;
     if (m == 2) disp = 4;
-    return __rcc_CreateFileA(path, access, 1, 0, disp, 128, 0);
+    h = __rcc_CreateFileA(path, access, 3, 0, disp, 128, 0);
+    if (h == -1) {
+        __rcc_errno = (int)__rcc_GetLastError();
+        return -1;
+    }
+    return h;
 #else
-    if (m == 0) return __sys_open(path, 0);
-    if (m == 1) return __sys_open(path, 577);
-    return __sys_open(path, 1089);
+    long r;
+    if (m == 0) r = __sys_open(path, 0);
+    else if (m == 1) r = __sys_open(path, 577);
+    else r = __sys_open(path, 1089);
+    if (r < 0) {
+        __rcc_errno = (int)(-r);
+        return -1;
+    }
+    return r;
 #endif
 }
 
 static long __rcc_write_fd(long fd, char *buf, long n) {
 #ifdef __RCC_WIN__
-    long done[2];
+    int done;
     long h = fd;
+    done = 0;
     if (h == 1) h = __rcc_GetStdHandle(-11);
     if (h == 2) h = __rcc_GetStdHandle(-12);
-    if (!__rcc_WriteFile(h, buf, n, done, 0)) return -1;
-    return done[0];
+    if (!__rcc_WriteFile(h, buf, n, &done, 0)) return -1;
+    return (long)done;
 #else
     return __sys_write_fd(fd, buf, n);
 #endif
@@ -2740,11 +2939,12 @@ void __rcc_divzero(void) {
 
 static long __rcc_read_fd(long fd, char *buf, long n) {
 #ifdef __RCC_WIN__
-    long got[2];
+    int got;
     long h = fd;
+    got = 0;
     if (h == 0) h = __rcc_GetStdHandle(-10);
-    if (!__rcc_ReadFile(h, buf, n, got, 0)) return -1;
-    return got[0];
+    if (!__rcc_ReadFile(h, buf, n, &got, 0)) return -1;
+    return (long)got;
 #else
     return __sys_read(fd, buf, n);
 #endif
@@ -2760,24 +2960,41 @@ static long __rcc_close(long fd) {
 
 FILE *fopen(char *path, char *mode) {
     int m = 0;
+    int i = 0;
+    long fd;
+    struct _RCC_FILE *f;
     char c = *mode;
     if (c == 'w') m = 1;
     if (c == 'a') m = 2;
-    if (__rcc_file_next >= 16) return (FILE *)0;
-    long fd = __rcc_open(path, m);
+    while (i < 16 && __rcc_file_used[i] != 0) i = i + 1;
+    if (i >= 16) return (FILE *)0;
+    fd = __rcc_open(path, m);
     if (fd < 0) return (FILE *)0;
-    struct _RCC_FILE *f = &__rcc_files[__rcc_file_next];
-    __rcc_file_next = __rcc_file_next + 1;
+    __rcc_file_used[i] = 1;
+    f = &__rcc_files[i];
     f->fd = fd;
     f->eof = 0;
+    f->err = 0;
     return (FILE *)f;
+}
+
+static int __rcc_file_index(FILE *fp) {
+    int i = 0;
+    while (i < 16) {
+        if (fp == (FILE *)&__rcc_files[i]) return i;
+        i = i + 1;
+    }
+    return -1;
 }
 
 int fclose(FILE *fp) {
     struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    int i;
     if (!f) return -1;
+    i = __rcc_file_index(fp);
     __rcc_close(f->fd);
     f->fd = -1;
+    if (i >= 0) __rcc_file_used[i] = 0;
     return 0;
 }
 
@@ -2877,8 +3094,19 @@ int fputs(char *s, FILE *fp) {
 
 int fseek(FILE *fp, long off, int whence) {
     struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    long h;
+    long hi;
+    long r;
     if (!f || f->fd < 0) return -1;
-#ifdef __RCC_X64__
+    f->eof = 0;
+#if defined(__RCC_WIN64__)
+    h = f->fd;
+    if (h == 1) h = __rcc_GetStdHandle(-11);
+    if (h == 2) h = __rcc_GetStdHandle(-12);
+    hi = (long)((long long)off >> 32);
+    r = __rcc_SetFilePointer(h, off, &hi, whence);
+    return r == -1 ? -1 : 0;
+#elif defined(__RCC_X64__)
     return __sys_lseek(f->fd, off, whence) < 0 ? -1 : 0;
 #else
     (void)off;
@@ -2889,8 +3117,18 @@ int fseek(FILE *fp, long off, int whence) {
 
 long ftell(FILE *fp) {
     struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    long h;
+    long hi;
+    long lo;
     if (!f || f->fd < 0) return -1;
-#ifdef __RCC_X64__
+#if defined(__RCC_WIN64__)
+    h = f->fd;
+    if (h == 1) h = __rcc_GetStdHandle(-11);
+    if (h == 2) h = __rcc_GetStdHandle(-12);
+    hi = 0;
+    lo = __rcc_SetFilePointer(h, 0, &hi, 1);
+    return lo;
+#elif defined(__RCC_X64__)
     return __sys_lseek(f->fd, 0, 1);
 #else
     return -1;
@@ -2904,6 +3142,14 @@ void rewind(FILE *fp) {
     f->eof = 0;
 }
 
+int ungetc(int c, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f || f->fd < 0) return -1;
+    if (fseek(fp, -1, 1) != 0) return -1;
+    f->eof = 0;
+    return c;
+}
+
 int setvbuf(FILE *fp, char *buf, int mode, unsigned long size) {
     // rcc streams are unbuffered; any buffering request is accepted as no-op.
     (void)fp;
@@ -2911,6 +3157,102 @@ int setvbuf(FILE *fp, char *buf, int mode, unsigned long size) {
     (void)mode;
     (void)size;
     return 0;
+}
+
+int setbuf(FILE *fp, char *buf) {
+    (void)fp;
+    (void)buf;
+    return 0;
+}
+
+int putc(int c, FILE *fp) {
+    return fputc(c, fp);
+}
+
+int getc(FILE *fp) {
+    return fgetc(fp);
+}
+
+int ferror(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f) return 1;
+    return f->err;
+}
+
+void clearerr(FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    if (!f) return;
+    f->eof = 0;
+    f->err = 0;
+}
+
+long long fgetpos(FILE *fp, long long *pos) {
+    long here = ftell(fp);
+    if (here < 0) return -1;
+    if (pos) *pos = (long long)here;
+    return 0;
+}
+
+int fsetpos(FILE *fp, long long *pos) {
+    if (!pos) return -1;
+    return fseek(fp, (long)*pos, 0);
+}
+
+static int __rcc_tmp_seq;
+
+char *tmpnam(char *s) {
+    static char name[32];
+    char *p = s ? s : name;
+    int n = __rcc_tmp_seq + 1;
+    int i;
+    __rcc_tmp_seq = n;
+    p[0] = 'r';
+    p[1] = 'c';
+    p[2] = 'c';
+    p[3] = 't';
+    p[4] = 'm';
+    p[5] = 'p';
+    i = 0;
+    if (n >= 10000) {
+        p[6] = (char)('0' + n / 10000);
+        i = 1;
+        n = n % 10000;
+    }
+    p[6 + i] = (char)('0' + n / 1000);
+    p[7 + i] = (char)('0' + n / 100 % 10);
+    p[8 + i] = (char)('0' + n / 10 % 10);
+    p[9 + i] = (char)('0' + n % 10);
+    p[10 + i] = '.';
+    p[11 + i] = 't';
+    p[12 + i] = 'm';
+    p[13 + i] = 'p';
+    p[14 + i] = 0;
+    return p;
+}
+
+FILE *tmpfile(void) {
+    char *n = tmpnam((char *)0);
+    return fopen(n, "w+");
+}
+
+FILE *freopen(char *path, char *mode, FILE *fp) {
+    struct _RCC_FILE *f = (struct _RCC_FILE *)fp;
+    int m = 0;
+    char c;
+    long fd;
+    if (!f || !path || !mode) return (FILE *)0;
+    c = *mode;
+    if (c == 'w') m = 1;
+    if (c == 'a') m = 2;
+    if (f->fd > 2) __rcc_close(f->fd);
+    f->fd = -1;
+    fd = __rcc_open(path, m);
+    if (fd < 0) return (FILE *)0;
+    f->fd = fd;
+    f->eof = 0;
+    f->err = 0;
+    if (fp == (FILE *)&__rcc_file_stdout) __rcc_stdout_fd = fd;
+    return fp;
 }
 
 #if !defined(__RCC_X64__) && !defined(__RCC_WIN64__)
@@ -3226,14 +3568,21 @@ int __rcc_vscan(char *fmt) {
 }
 
 void perror(char *s) {
+    char *m;
+    long n;
+    m = "error";
+    if (__rcc_errno == 2) m = "No such file or directory";
+    if (__rcc_errno == 3) m = "No such file or directory";
+    if (__rcc_errno == 5) m = "Permission denied";
+    if (__rcc_errno == 32) m = "Permission denied";
     if (s && *s) {
-        long n = 0;
+        n = 0;
         while (s[n]) n = n + 1;
         __rcc_write_fd(2, s, n);
-        __rcc_write_fd(2, ": error\n", 8);
-    } else {
-        __rcc_write_fd(2, "error\n", 6);
+        __rcc_write_fd(2, ": ", 2);
     }
+    __rcc_write_fd(2, m, __sl(m));
+    __rcc_write_fd(2, "\n", 1);
 }
 
 struct lconv {

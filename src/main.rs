@@ -144,6 +144,10 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
         // shadow slots in eight-byte steps.
         pp.define("__rcc_win64_abi__", "1");
     }
+    if matches!(abi, Abi::I386 | Abi::Win32 | Abi::Arm7) {
+        // Stack-passed arguments in four-byte slots, eight-byte aligned pairs.
+        pp.define("__rcc_ilp32_abi__", "1");
+    }
     pp.define("__CHAR_BIT__", "8");
     pp.define("__BYTE_ORDER__", "1234");
     pp.define("__ORDER_LITTLE_ENDIAN__", "1234");
@@ -192,11 +196,17 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
             if host { pp.define("_MSC_FULL_VER", "194435207"); }
             if host { pp.define("_MSC_BUILD", "0"); }
             if host { pp.define("_MSC_EXTENSIONS", "1"); }
+            if host { pp.define("_CRT_SECURE_NO_WARNINGS", "1"); }
+            if host { pp.define("_CRT_NONSTDC_NO_WARNINGS", "1"); }
+            if host { pp.define("_NO_CRT_STDIO_INLINE", "1"); }
         }
         Abi::Win32 => {
             pp.define("_WIN32", "1");
             if host { pp.define("_M_IX86", "600"); }
             if host { pp.define("_MSC_VER", "1944"); }
+            if host { pp.define("_CRT_SECURE_NO_WARNINGS", "1"); }
+            if host { pp.define("_CRT_NONSTDC_NO_WARNINGS", "1"); }
+            if host { pp.define("_NO_CRT_STDIO_INLINE", "1"); }
         }
         Abi::Darwin | Abi::DarwinA64 => {
             pp.define("__APPLE__", "1");
@@ -205,8 +215,8 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.16";
-const BUILD_ID: &str = "2026-12-29";
+const VERSION: &str = "1.4.17";
+const BUILD_ID: &str = "2026-12-30";
 
 fn abi_name(abi: Abi) -> &'static str {
     match abi {

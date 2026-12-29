@@ -1752,6 +1752,13 @@ impl Parser {
             0
         };
         let sret = f.ret.is_byref() as usize;
+        // Win64 saves rdi/rsi in the frame instead of pushing them, so that the
+        // shadow slots and the stack arguments keep the standard offsets.
+        let saved_slot = if self.abi == Abi::Win64 {
+            self.new_local_bytes(16, 8)
+        } else {
+            0
+        };
         let mut ptypes: Vec<Ty> = Vec::new();
         if sret == 1 {
             ptypes.push(Ty::Ptr(Box::new(Ty::Void)));
@@ -1769,7 +1776,7 @@ impl Parser {
                 ArgLoc::Stack(k) => self.abi.stack_arg_off_k(k),
                 // A variadic function keeps its named parameters where the
                 // caller put them, so that `__va_start` can walk the slots.
-                _ if home => 32 + 8 * li as i64,
+                _ if home => 16 + 8 * li as i64,
                 ArgLoc::Gp(_) | ArgLoc::Fp(_) => self.new_local(ty),
             };
             let nm = f.names.get(i).cloned().unwrap_or_default();
@@ -1781,13 +1788,17 @@ impl Parser {
         }
 
         let body_line = self.peek().line;
-        // SysV x86-64 passes unnamed arguments in registers, so a variadic
-        // function needs a register save area plus the descriptor that
+        // SysV x86-64 and AAPCS64 pass unnamed arguments in registers, so a
+        // variadic function needs a register save area plus the descriptor that
         // `va_start` copies out. Both live in one block of the frame, and the
         // identifier `__rcc__va` only exists to give the header macro its
-        // address.
-        let va_slot = if self.abi == Abi::SysV && f.variadic {
-            let off = self.new_local_bytes(224, 16);
+        // address. AAPCS32 keeps the same idea with four integer registers and
+        // eight floating ones.
+        let va_slot = if f.variadic
+            && (self.abi == Abi::SysV || self.abi == Abi::A64 || self.abi == Abi::Arm7)
+        {
+            let bytes = if self.abi == Abi::Arm7 { 104 } else { 224 };
+            let off = self.new_local_bytes(bytes, 16);
             self.declare_local("__rcc__va", off, Ty::Ptr(Box::new(Ty::Char)))?;
             off
         } else {
@@ -1825,6 +1836,7 @@ impl Parser {
             is_inline,
             variadic: f.variadic,
             va_slot,
+            saved_slot,
             line: body_line,
         });
         Ok(())

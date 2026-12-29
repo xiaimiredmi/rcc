@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.16
+ rcc 1.4.17
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.16-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.17-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.16
+rcc --where                             # /usr/lib/rcc/1.4.17
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.16/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.16/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.16/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.16\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.16\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.17/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.17/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.17/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.17\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.17\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -300,6 +300,31 @@ were declared in `<ctype.h>` but defined nowhere on the Windows targets, so
 now ASCII implementations beside `isxdigit`, `isblank`, `iscntrl` and `isgraph`,
 and `charclass.c` in `examples/` compiles on every target.
 
+1.4.17 makes the Windows and Linux C library agree with gcc on one test bench: a
+single source file that walks all thirteen stdio topics in order (macros and
+standard streams, character and string I/O, block I/O, file positioning,
+printf family, scanf family, the v family through user-written wrappers,
+buffering, error and status flags, temp files, rename and remove, freopen).
+On Linux the output is now byte-identical to the same file built with gcc; on
+Windows it is byte-identical to clang-cl apart from the platform macro values.
+Getting there needed six runtime fixes and one codegen fix. A 32-bit
+`SetFilePointer` call replaced the 64-bit one, because `long` is four bytes
+on Windows and an eight-byte out parameter overlapped the neighbouring local.
+`ReadFile` and `WriteFile` take a `DWORD` count through an `int *` for
+the same reason; passing a `long *` left the upper four bytes of the count
+uninitialised, so `fgetc` never saw EOF and looped forever. The FILE pool
+recycles slots instead of bumping an index, so the fourteenth `fopen` no
+longer fails. `fopen` shares the file for read and write, so a stream can be
+reopened while still open, and `freopen` retargets the handle `printf`
+actually writes to, which makes `freopen("CON", "w", stdout)` behave.
+`perror` reports the text the C library reports instead of the bare word
+`error`. On the codegen side, an assignment to a narrow integer now
+sign-extends or zero-extends the stored value, so `while ((c = fgetc(fp)) !=
+EOF)` terminates on every target instead of spinning forever. The bundled
+`<stdio.h>` also gained the macros and declarations the file needs (`BUFSIZ`,
+`FOPEN_MAX`, `FILENAME_MAX`, `L_tmpnam`, `TMP_MAX`, `_IOFBF` and the
+rest), with the glibc values so Linux output matches gcc. The regression suite
+runs 117 cases, all passing.
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and

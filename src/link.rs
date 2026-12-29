@@ -843,7 +843,7 @@ pub fn write_elf_arm32(m: &Merged, entry: &str, out: &str) -> Result<(), String>
 
 pub const SEC_IDATA: u8 = 4;
 
-const KERNEL32_IMPORTS: [&str; 20] = [
+const KERNEL32_IMPORTS: [&str; 22] = [
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -854,6 +854,8 @@ const KERNEL32_IMPORTS: [&str; 20] = [
     "Sleep",
     "DeleteFileA",
     "MoveFileA",
+    "SetFilePointer",
+    "GetLastError",
     "GetModuleHandleA",
     "GetCommandLineA",
     "GetTickCount64",
@@ -936,7 +938,7 @@ const GDI32_IMPORTS: [&str; 18] = [
     "SetStretchBltMode",
 ];
 
-const UCRT_IMPORTS: [&str; 132] = [
+const UCRT_IMPORTS: [&str; 114] = [
     "__acrt_iob_func",
     "__stdio_common_vfprintf",
     "__stdio_common_vfwprintf",
@@ -958,24 +960,6 @@ const UCRT_IMPORTS: [&str; 132] = [
     "_exit",
     "_Exit",
     "abort",
-    "fopen",
-    "fclose",
-    "fflush",
-    "fputc",
-    "fgetc",
-    "fputs",
-    "fgets",
-    "fwrite",
-    "fread",
-    "fseek",
-    "ftell",
-    "remove",
-    "rename",
-    "setvbuf",
-    "ungetc",
-    "putchar",
-    "getchar",
-    "puts",
     "strtod",
     "strtof",
     "strtold",
@@ -1089,6 +1073,9 @@ fn import_plan(m: &Merged) -> Vec<(&'static str, Vec<&'static str>)> {
         let used: Vec<&'static str> = names
             .iter()
             .filter(|n| {
+                if m.syms.contains_key(**n) {
+                    return false;
+                }
                 m.fixups.iter().any(|(_, _, sym, _, _)| {
                     let bare = sym.strip_prefix("__imp_").unwrap_or(sym.as_str());
                     bare == **n
@@ -1268,10 +1255,12 @@ pub fn write_pe(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
     let idata_raw_size = rva_align(idata.len() as u64, file_align).max(file_align);
     let image_size = rva_align(idata_rva + idata.len() as u64, sec_align);
 
-    // add the IAT symbols
+    // add the IAT symbols; a name the program itself defines keeps its definition
     let mut syms = m.syms.clone();
     for (i, (name, off)) in iat_syms.iter().enumerate() {
-        syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        if !syms.contains_key(name) {
+            syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        }
         syms.insert(format!("__imp_{}", name), (SEC_IDATA, *off));
     }
 
@@ -1512,7 +1501,9 @@ pub fn write_pe32(m: &Merged, entry: &str, out: &str) -> Result<(), String> {
 
     let mut syms = m.syms.clone();
     for (i, (name, off)) in iat_syms.iter().enumerate() {
-        syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        if !syms.contains_key(name) {
+            syms.insert(name.clone(), (SEC_TEXT, stub_base + i as u64 * 6));
+        }
         syms.insert(format!("__imp_{}", name), (SEC_IDATA, *off));
     }
 

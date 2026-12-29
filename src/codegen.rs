@@ -548,9 +548,10 @@ impl Codegen {
                 self.w("  push %rbp");
             }
             Abi::Win64 => {
-                // rdi / rsi are non-volatile registers on Win64 and must be saved.
-                self.w("  push %rdi");
-                self.w("  push %rsi");
+                // Only the frame pointer is pushed, so the shadow slots sit at
+                // rbp+16 and the first stack argument at rbp+48, exactly where
+                // a Microsoft caller puts them. rdi/rsi are saved in the frame
+                // right after the stack pointer is dropped.
                 self.w("  push %rbp");
             }
             Abi::A64 | Abi::DarwinA64 => {
@@ -579,13 +580,19 @@ impl Codegen {
         self.ld_max = 0;
         self.w("  sub $__RCC_FRAME__, %rsp");
 
+        // Win64 keeps its two non-volatile argument registers in the frame.
+        if self.abi == Abi::Win64 && f.saved_slot != 0 {
+            self.emit(format_args!("  mov %rdi, {}(%rbp)", f.saved_slot));
+            self.emit(format_args!("  mov %rsi, {}(%rbp)", f.saved_slot + 8));
+        }
+
         // Win64 variadic entry: the caller passes the arguments in registers and
         // the callee owns the home slots. Spill all four integer registers so
         // that the unnamed arguments sit right after the named ones and
         // `__va_start` can walk memory.
         if self.abi == Abi::Win64 && f.variadic {
             for (i, r) in ["%rcx", "%rdx", "%r8", "%r9"].iter().enumerate() {
-                self.emit(format_args!("  mov {}, {}(%rbp)", r, 32 + 8 * i));
+                self.emit(format_args!("  mov {}, {}(%rbp)", r, 16 + 8 * i));
             }
         }
 
@@ -729,9 +736,11 @@ impl Codegen {
                 self.w("  pop %rbp");
             }
             Abi::Win64 => {
+                if f.saved_slot != 0 {
+                    self.emit(format_args!("  mov {}(%rbp), %rdi", f.saved_slot));
+                    self.emit(format_args!("  mov {}(%rbp), %rsi", f.saved_slot + 8));
+                }
                 self.w("  pop %rbp");
-                self.w("  pop %rsi");
-                self.w("  pop %rdi");
             }
             Abi::A64 | Abi::DarwinA64 | Abi::Arm7 => {}
             Abi::I386 | Abi::Win32 => {
@@ -866,6 +875,41 @@ impl Codegen {
             }
         }
         Ok(())
+    }
+
+    /// An assignment leaves the stored value in %rax, and the C type of that
+    /// value is the destination type: narrow signed values must be sign
+    /// extended so that a later 64-bit comparison or arithmetic sees the
+    /// negative number instead of its zero-filled low half.
+    fn extend_value(&mut self, ty: &Ty) {
+        if ty.is_float() || ty.is_aggregate() || ty.is_int128() {
+            return;
+        }
+        let signed = !ty.is_unsigned();
+        match size_of(ty) {
+            1 => {
+                if signed {
+                    self.w("  movsbq %al, %rax");
+                } else {
+                    self.w("  movzbl %al, %eax");
+                }
+            }
+            2 => {
+                if signed {
+                    self.w("  movswq %ax, %rax");
+                } else {
+                    self.w("  movzwl %ax, %eax");
+                }
+            }
+            4 => {
+                if signed {
+                    self.w("  movslq %eax, %rax");
+                } else {
+                    self.w("  mov %eax, %eax");
+                }
+            }
+            _ => {}
+        }
     }
 
     fn store(&mut self, ty: &Ty) -> Result<(), String> {
@@ -1566,6 +1610,8 @@ impl Codegen {
                     self.store(&lhs.ty)?;
                     if lhs.ty.is_byref() {
                         self.w("  mov %rdi, %rax");
+                    } else {
+                        self.extend_value(&lhs.ty);
                     }
                     return Ok(());
                 }
@@ -1587,6 +1633,8 @@ impl Codegen {
                 self.store(&lhs.ty)?;
                 if lhs.ty.is_byref() {
                     self.w("  mov %rdi, %rax");
+                } else {
+                    self.extend_value(&lhs.ty);
                 }
             }
             NodeKind::Cast(e) => {

@@ -203,6 +203,9 @@ pub struct Function {
     /// Frame slot of the SysV variadic register-save block (0 when the
     /// function is not variadic or the ABI does not need one)
     pub va_slot: i64,
+    /// Frame slot holding the saved Win64 callee-saved argument registers
+    /// (0 on the ABIs that push them in the prologue)
+    pub saved_slot: i64,
     /// Source line of the opening `{` of the function body (1-based), used by
     /// `-g` to emit `.loc` directives. 0 = unknown.
     pub line: usize,
