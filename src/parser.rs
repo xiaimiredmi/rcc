@@ -91,6 +91,10 @@ pub struct Parser {
     abi: Abi,
     /// C23 keyword mode: `bool` / `true` / `false` / `nullptr` are keywords.
     std_c23: bool,
+    /// `#pragma pack(n)` currently in force: member alignment is capped at n.
+    pack: Option<usize>,
+    /// Saved states for `#pragma pack(push, n)` / `#pragma pack(pop)`.
+    pack_stack: Vec<Option<usize>>,
 }
 
 fn fold(op: BinOp, a: i64, b: i64) -> Option<i64> {
@@ -297,6 +301,8 @@ impl Parser {
             cur_ret: Ty::Int,
             abi,
             std_c23,
+            pack: None,
+            pack_stack: Vec::new(),
         }
     }
 
@@ -309,8 +315,53 @@ impl Parser {
         self
     }
 
-    fn note_local_decl(&mut self, name: &str) {
-        self.locals_decl.push(name.to_string());
+    /// Consume any `#pragma pack` markers the preprocessor left in the stream and
+    /// update the alignment state. Accepted forms: `pack()`, `pack(n)`,
+    /// `pack(push)`, `pack(push, n)`, `pack(pop)` and `pack(pop, n)`.
+    fn absorb_pragma_pack(&mut self) {
+        while self.peek().text == "__rcc_pragma_pack" {
+            self.next();
+            let mut args: Vec<String> = Vec::new();
+            if self.consume("(") {
+                while !self.at(")") && !self.at_eof() {
+                    let t = self.next();
+                    args.push(if t.text.is_empty() && t.kind == TokKind::Num {
+                        t.val.to_string()
+                    } else {
+                        t.text
+                    });
+                }
+                self.consume(")");
+            }
+            // The marker carries only what followed the pragma name, so the
+            // argument list is already clean apart from separators.
+            let rest: Vec<&str> = args
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| *s != "(" && *s != ")" && *s != ",")
+                .collect();            let num: Option<usize> = rest
+                .iter()
+                .find_map(|a| a.parse::<i64>().ok())
+                .and_then(|n| if n > 0 { Some(n as usize) } else { None });
+            match rest.first().copied() {
+                Some("push") => {
+                    self.pack_stack.push(self.pack);
+                    if let Some(n) = num {
+                        self.pack = Some(n);
+                    }
+                }
+                Some("pop") => {
+                    self.pack = self.pack_stack.pop().unwrap_or(None);
+                    if let Some(n) = num {
+                        self.pack = Some(n);
+                    }
+                }
+                _ => self.pack = num,
+            }
+        }
+    }
+
+    fn note_local_decl(&mut self, name: &str) {        self.locals_decl.push(name.to_string());
     }
 
     fn mark_local_used(&mut self, name: &str) {
@@ -1003,6 +1054,10 @@ impl Parser {
         let mut max_size = 0usize;
 
         while !self.consume("}") {
+            self.absorb_pragma_pack();
+            if self.consume("}") {
+                break;
+            }
             let mut attr = DeclAttr::default();
             let base = self.declspec(&mut attr)?;
             loop {
@@ -1015,11 +1070,16 @@ impl Parser {
                 // Member alignment: packed struct forces 1; an explicit member
                 // aligned(N) wins over the natural alignment.
                 let natural_al = align_of(&ty);
-                let m_al = if sattr.packed {
-                    1
-                } else {
-                    mattr.align.unwrap_or(natural_al)
-                };
+                let mut m_al = mattr.align.unwrap_or(natural_al);
+                if sattr.packed {
+                    m_al = 1;
+                } else if let Some(p) = self.pack {
+                    // `#pragma pack(n)` caps the alignment of every member,
+                    // including members whose type is aligned more strictly.
+                    if m_al > p {
+                        m_al = p;
+                    }
+                }
                 let sz = size_of(&ty);
                 if m_al > max_align {
                     max_align = m_al;
@@ -1090,6 +1150,8 @@ impl Parser {
         sattr.merge(self.parse_attrs());
         let struct_align = if sattr.packed {
             1
+        } else if let (Some(p), None) = (self.pack, sattr.align) {
+            max_align.min(p)
         } else {
             sattr.align.unwrap_or(max_align).max(max_align)
         };
@@ -1295,6 +1357,10 @@ impl Parser {
 
     pub fn parse_program(mut self) -> Result<Program, String> {
         while !self.at_eof() {
+            self.absorb_pragma_pack();
+            if self.at_eof() {
+                break;
+            }
             while self.at("__attribute__") {
                 self.skip_attribute();
             }
@@ -2082,6 +2148,7 @@ impl Parser {
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
+        self.absorb_pragma_pack();
         if self.peek().text == "asm" || self.peek().text == "__asm__" {
             return self.parse_asm_stmt();
         }

@@ -130,6 +130,12 @@ fn code_of(msg: &str) -> (&'static str, &'static str) {
     if m.contains("cannot find include") || m.contains("include file") {
         return ("E0502", "an included file could not be found");
     }
+    if m.contains("cannot be evaluated") && m.contains("#if") {
+        return (
+            "E0504",
+            "the #if expression calls a macro that is not defined",
+        );
+    }
     if m.contains("not supported")
         || m.contains("unsupported")
         || m.contains("is not implemented")
@@ -209,6 +215,11 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0502" => {
             "The preprocessor could not open the named file. Check the include path\n\
              (-I) and the spelling of the header."
+        }
+        "E0504" => {
+            "A #if expression calls a name that expands to nothing, and C has no\n\
+             definition to fall back on. Either define the macro before the #if,\n\
+             or test it with #ifdef so an absent macro is not an error."
         }
         _ => return None,
     };
@@ -401,6 +412,7 @@ fn label_of(code: &str) -> Option<&'static str> {
         "E0501" => "unterminated literal",
         "E0502" => "header not found",
         "E0503" => "invalid token",
+        "E0504" => "macro not defined",
         _ => return None,
     })
 }
@@ -560,6 +572,9 @@ fn fix_hint(
         "E0306" => Some(
             "declare the variable with the exact type the prototype names, or cast at the call"
                 .to_string(),
+        ),
+        "E0504" => Some(
+            "define the macro before this #if, or wrap the test in #ifdef".to_string(),
         ),
         "E0301" => Some("add an explicit cast where the conversion is intended".to_string()),
         "E0303" => Some("give the array a positive constant size".to_string()),

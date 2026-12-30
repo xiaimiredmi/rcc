@@ -412,19 +412,11 @@ impl Preprocessor {
                         let first = line.first().map(|t| t.text.as_str());
                         match first {
                             Some("pack") => {
-    let val: Option<i64> = line
-        .iter()
-        .find(|t| t.kind == TokKind::Num)
-        .map(|t| t.val);
-    if let Some(n) = val {
-        if n != 0 && n < 8 {
-            return Err(format!(
-                "unsupported: #pragma pack is not implemented for pack({}) (use __attribute__((packed)))",
-                n
-            ));
-        }
-    }
-}Some("message") => {
+                                // `#pragma pack` changes struct layout, which the
+                                // parser decides, so leave a marker in the token
+                                // stream instead of dropping the directive.
+                                self.out.extend(pack_marker(&line, t.line));
+                            }Some("message") => {
                                 let msg: String = line
                                     .iter()
                                     .skip(1)
@@ -784,12 +776,27 @@ impl Preprocessor {
             return Err("#if with no expression".to_string());
         }
         let mut p = CondParser { toks: &expanded, pos: 0 };
-        let v = p.cond()?;
+        let here = expanded.first().map(|t| t.line).unwrap_or(0);
+        let v = match p.cond() {
+            Ok(v) => v,
+            // Carry the location of the directive so the diagnostic can point
+            // at the line that holds the failing #if.
+            Err(m) => {
+                if here > 0 && !self.cur_file.is_empty() {
+                    return Err(format!("{}:{}: {}", self.cur_file, here, m));
+                }
+                return Err(m);
+            }
+        };
         if p.pos != expanded.len() {
-            return Err(format!(
+            let msg = format!(
                 "#if: trailing tokens after expression: '{}'",
                 expanded[p.pos].text
-            ));
+            );
+            if here > 0 && !self.cur_file.is_empty() {
+                return Err(format!("{}:{}: {}", self.cur_file, here, msg));
+            }
+            return Err(msg);
         }
         Ok(v)
     }
@@ -899,35 +906,80 @@ fn has_attribute(name: &str) -> i64 {
 fn detect_guard(toks: &[Token]) -> Option<String> {
     let n = toks.len();
     let mut i = 0;
-    while i < n && !(toks[i].kind == TokKind::Punct && toks[i].text == "#") {
+    while i < n
+        && !(toks[i].kind == TokKind::Punct && toks[i].text == "#" && toks[i].at_bol)
+    {
         i += 1;
     }
     if i + 1 >= n {
         return None;
     }
-    let d = toks[i + 1].text.as_str();
-    if d == "ifndef" {
-        return toks.get(i + 2).map(|t| t.text.clone());
-    }
-    if d == "if" {
-        let mut j = i + 2;
-        if j < n && toks[j].text == "!" {
-            j += 1;
-        }
-        if j < n && toks[j].text == "defined" {
-            j += 1;
-            if j < n && toks[j].text == "(" {
+    let name = match toks[i + 1].text.as_str() {
+        "ifndef" => toks
+            .get(i + 2)
+            .filter(|t| t.is_ident())
+            .map(|t| t.text.clone())?,
+        "if" => {
+            let mut j = i + 2;
+            if toks.get(j).map(|t| t.text.as_str()) == Some("!") {
                 j += 1;
-                return toks.get(j).map(|t| t.text.clone());
             }
-            return toks.get(j).map(|t| t.text.clone());
+            if toks.get(j).map(|t| t.text.as_str()) != Some("defined") {
+                return None;
+            }
+            j += 1;
+            if toks.get(j).map(|t| t.text.as_str()) == Some("(") {
+                j += 1;
+            }
+            toks.get(j).filter(|t| t.is_ident()).map(|t| t.text.clone())?
         }
+        _ => return None,
+    };
+    // A leading `#ifndef X` is only an include guard when the very next directive
+    // defines X. Headers that probe a feature first, e.g.
+    //   #ifndef __GLIBC_INTERNAL_STARTING_HEADER_IMPLEMENTATION
+    //   # error "Never include this header directly"
+    //   #endif
+    // would otherwise be skipped whole as soon as a caller defines X, and the
+    // declarations in that header would vanish without a word.
+    let mut j = i + 2;
+    while j < n
+        && !(toks[j].kind == TokKind::Punct && toks[j].text == "#" && toks[j].at_bol)
+    {
+        j += 1;
     }
-    None
+    if j + 2 >= n {
+        return None;
+    }
+    if toks[j + 1].text != "define" || toks[j + 2].text != name {
+        return None;
+    }
+    Some(name)
 }
 
-fn skip_line(toks: &[Token], i: usize) -> usize {
-    let mut j = i;
+/// Marker emitted for `#pragma pack(...)`: `__rcc_pragma_pack ( <args...> )`.
+/// The parser consumes it in declaration and statement position and keeps the
+/// resulting alignment state, so a struct defined while the pragma is active
+/// is laid out with that packing instead of the natural alignment.
+fn pack_marker(line: &[Token], at: usize) -> Vec<Token> {
+    let mut head = Token::eof(at);
+    head.kind = TokKind::Ident;
+    head.text = "__rcc_pragma_pack".to_string();
+    head.at_bol = true;
+    let mut out = vec![head];
+    // `line` starts with the pragma name itself; what follows is `( ... )`.
+    for t in line.iter().skip(1) {
+        let mut c = t.clone();
+        if c.text.is_empty() && c.kind == TokKind::Num {
+            c.text = c.val.to_string();
+        }
+        c.at_bol = false;
+        out.push(c);
+    }
+    out
+}
+
+fn skip_line(toks: &[Token], i: usize) -> usize {    let mut j = i;
     while j < toks.len() && !toks[j].at_bol && toks[j].kind != TokKind::Eof {
         j += 1;
     }
@@ -1358,8 +1410,8 @@ impl<'a> CondParser<'a> {
                 let n = self.pos + 1;
                 if n < self.toks.len() && self.toks[n].is("(") {
                     return Err(format!(
-                        "#if: unsupported function-like macro in condition: {}(...)",
-                        t.text
+                        "#if: '{}' is not defined, so the call '{}(...)' cannot be evaluated",
+                        t.text, t.text
                     ));
                 }
                 // Undefined identifiers in #if evaluate to 0.

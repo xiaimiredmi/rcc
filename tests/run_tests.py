@@ -83,7 +83,6 @@ NEG_CASES = [
     ("neg_empty_extra", "too many arguments"),
     ("neg_float128", "unsupported type: '_Float128'"),
     ("neg_knr", "expected a type specifier"),
-    ("neg_pragma_pack", "#pragma pack is not implemented"),
     ("neg_void_extra", "too many arguments"),
 ]
 

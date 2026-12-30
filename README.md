@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.19
+ rcc 1.4.20
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.19-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.20-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.19
+rcc --where                             # /usr/lib/rcc/1.4.20
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.19/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.19/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.19/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.19\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.19\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.20/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.20/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.20/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.20\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.20\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -325,7 +325,7 @@ EOF)` terminates on every target instead of spinning forever. The bundled
 `FOPEN_MAX`, `FILENAME_MAX`, `L_tmpnam`, `TMP_MAX`, `_IOFBF` and the
 rest), with the glibc values so Linux output matches gcc. The regression suite
 runs 117 cases, all passing.
-1.4.19 rewrites the diagnostic renderer so a failure reads like a rustc
+1.4.20 rewrites the diagnostic renderer so a failure reads like a rustc
 failure and, wherever the compiler knows enough, says what to change. The level
 and the code come first, an arrow carries `file:line:column`, the source line
 sits behind a numbered gutter, and the carets under the offending token carry a
@@ -347,7 +347,7 @@ mode before the first escape is written, so CMD and Windows Terminal render the
 colours instead of printing the escape bytes. `--color=never`, `NO_COLOR` and a
 redirected stderr still produce plain text with no escapes, and the regression
 suite checks both policies.
-1.4.19 also fixes `fpos_t`. The bundled `<stdio.h>` declared it as `long`, which
+1.4.20 also fixes `fpos_t`. The bundled `<stdio.h>` declared it as `long`, which
 is four bytes while the Windows x64 C runtime writes an eight-byte position
 through the pointer, so any `fgetpos` call smashed four bytes of the caller's
 stack and the program died right after. `fpos_t` now matches the host runtime on
@@ -356,6 +356,29 @@ struct under glibc and musl, `long` on 32-bit Windows. `setvbuf`, `setbuf`,
 `tmpnam`, `fread`, `fscanf`, the `v` family and `freopen` were exercised at the
 same time with a 13-section stdio test program on both Windows and Linux; all
 sections now run to the end with identical numbers on both sides.
+1.4.20 supports `#pragma pack`. The preprocessor used to reject `pack(n)` for any
+`n` below 8 and told the reader to write `__attribute__((packed))` instead, which
+is not what the source says. `pack(n)`, `pack()`, `pack(push[, n])` and
+`pack(pop[, n])` now take effect: each member is aligned to the smaller of its
+natural alignment and the current level, the struct alignment is capped the same
+way, and a packed struct nested in a packed struct keeps the outer level. Layout
+now matches clang value for value (`pack(1)` 13, `pack(2)` 14, plain 16, and the
+same offsets), and `offsetof` follows, because the bundled `<stddef.h>` shipped
+`offsetof(type, member)` as a literal zero; it now expands to
+`__builtin_offsetof`, which was already implemented and already honours
+packing. The other fix is in `#if`: a header whose first directive is
+`#ifndef X` / `#error` / `#endif` was mistaken for an include guard, so when the
+caller happened to define `X` the whole file was skipped in silence and every
+macro it exported went missing. A file now counts as guarded only when the
+`#define` of the same name follows immediately, which is what makes glibc's
+`<bits/libc-header-start.h>` and the `<stdio.h>` chain behind it work: `#if
+__GLIBC_USE (ISOC23)` and `#if __GNUC_PREREQ (7, 0)` evaluate instead of
+failing. When the macro really is undefined the message is now explicit and
+carries the location (`error[E0504] ... --> file:line:col ... = help: define the
+macro before this #if, or wrap the test in #ifdef`). The regression suite grows
+the two cases (`t111_pragma_pack`, `t112_if_func_macro`) and drops the old
+negative case that pinned the "not implemented" diagnostic; 117 cases pass on
+Linux x86-64.
 
 ## Kernel compatibility (3.x)
 
