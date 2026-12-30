@@ -139,7 +139,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     pp.define("__STDC_VERSION__", &std_ver.to_string());
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
     pp.define("__rcc__", "1");
-    pp.define("__rcc_version__", "10423");
+    pp.define("__rcc_version__", "10424");
     if abi == Abi::Win64 {
         // The bundled headers need to know that unnamed arguments walk the
         // shadow slots in eight-byte steps.
@@ -216,7 +216,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.23";
+const VERSION: &str = "1.4.24";
 const BUILD_ID: &str = "2026-12-30";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -1025,6 +1025,10 @@ fn run(args: &[String]) -> Result<(), String> {
         );
     }
     let mut int_objs: Vec<assembler::Object> = Vec::new();
+    // Set when any translation unit may print a floating point value; the
+    // runtime then keeps its %e/%f/%g formatter. Programs that never do get a
+    // markedly smaller executable.
+    let mut want_pf_float = false;
 
     let tmp = std::env::temp_dir();
     let pid = std::process::id();
@@ -1145,6 +1149,12 @@ fn run(args: &[String]) -> Result<(), String> {
                     return Err(format!("warning treated as error: {}", w));
                 }
                 eprintln!("warning: {}", w);
+            }
+            if !want_pf_float && crate::ast::wants_float_printf(&program) {
+                want_pf_float = true;
+                if o.verbose {
+                    eprintln!("rcc: {} prints floating point values", input);
+                }
             }
 
             if is_x86_32 {
@@ -1434,6 +1444,12 @@ fn run(args: &[String]) -> Result<(), String> {
                         set.insert(f.sym.clone());
                     }
                 }
+            }
+            // Not a real symbol: it only tells the runtime whether the floating
+            // point half of the formatter has to be compiled in. It is part of
+            // the pruned-runtime cache key, so both variants stay apart.
+            if want_pf_float {
+                set.insert("__rcc_pf_float".to_string());
             }
             set
         };

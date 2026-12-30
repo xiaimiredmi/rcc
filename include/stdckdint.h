@@ -3,9 +3,11 @@
 
 /* Checked integer arithmetic (C23). Type-generic macros dispatch on the
  * result pointer's pointee type; overflow returns 1 and stores the wrapped
- * result. Supported pointee types: int, unsigned int, long, unsigned long
- * (rcc's long is 64-bit). Other types fall through to an undefined symbol,
- * which fails the link instead of silently miscomputing.
+ * result. Supported pointee types: int, unsigned int, long, unsigned long.
+ * The helpers stay inside the width of the type they handle, so they are
+ * correct whether long is 64-bit (LP64) or 32-bit (LLP64, Windows). Other
+ * types fall through to an undefined symbol, which fails the link instead of
+ * silently miscomputing.
  */
 int __rcc_ckd_unsupported_type(void);
 
@@ -56,14 +58,23 @@ static int __ckd_sub_l(long *r, long a, long b) {
 }
 
 static int __ckd_mul_u(unsigned int *r, unsigned int a, unsigned int b) {
-    unsigned long p = (unsigned long)a * (unsigned long)b;
-    *r = (unsigned int)p;
-    return p > 4294967295UL;
+    unsigned int p = a * b;
+    *r = p;
+    if (a == 0 || b == 0) return 0;
+    return p / a != b;
 }
 static int __ckd_mul_i(int *r, int a, int b) {
-    long p = (long)a * (long)b;
-    *r = (int)p;
-    return p > 2147483647L || p < -2147483647L - 1L;
+    int p;
+    if (a == 0 || b == 0) {
+        *r = 0;
+        return 0;
+    }
+    p = (int)((unsigned int)a * (unsigned int)b);
+    *r = p;
+    /* (-1) * b only overflows for b == INT_MIN; every other product is safe
+       to check by dividing back, because a is neither 0 nor -1. */
+    if (a == -1) return b == (-2147483647 - 1) ? 1 : 0;
+    return p / a != b;
 }
 static int __ckd_mul_ul(unsigned long *r, unsigned long a, unsigned long b) {
     unsigned long p = a * b;
@@ -72,11 +83,16 @@ static int __ckd_mul_ul(unsigned long *r, unsigned long a, unsigned long b) {
     return p / a != b;
 }
 static int __ckd_mul_l(long *r, long a, long b) {
-    long p = a * b;
+    long p;
+    if (a == 0 || b == 0) {
+        *r = 0;
+        return 0;
+    }
+    p = (long)((unsigned long)a * (unsigned long)b);
     *r = p;
-    if (a == 0 || b == 0) return 0;
-    if (a == -1 && b == -9223372036854775807L - 1L) return 1;
-    if (b == -1 && a == -9223372036854775807L - 1L) return 1;
+    /* Same shape as the int version, with LONG_MIN derived from the type so
+       the check works for both 32-bit and 64-bit long. */
+    if (a == -1) return b == -(long)((unsigned long)-1 / 2) - 1 ? 1 : 0;
     return p / a != b;
 }
 

@@ -348,6 +348,249 @@ pub fn sret_frame_slots(body: &Stmt, stack_size: i64) -> Vec<i64> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Floating point formatter demand
+//
+// The printf family of the runtime is one shared formatter; its %e/%f/%g code is
+// by far the largest piece of it. A translation unit that only ever prints
+// integers therefore says so up front, and the runtime is compiled without that
+// code (`__RCC_PF_FLOAT__`), which keeps such executables several kilobytes
+// smaller. Anything the analysis cannot decide counts as "yes": a format string
+// that is not a literal, or the address of a printf function being taken.
+// ---------------------------------------------------------------------------
+
+fn is_vararg_print(name: &str) -> Option<usize> {
+    // Number of the argument that carries the format string.
+    match name {
+        "printf" | "vprintf" | "dprintf" => Some(0),
+        "fprintf" | "sprintf" | "snprintf" | "vfprintf" | "vsprintf" | "vsnprintf" => Some(1),
+        _ => None,
+    }
+}
+
+fn is_float_conv(c: u8) -> bool {
+    matches!(c, b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A')
+}
+
+/// True when a format string contains a floating point conversion.
+pub fn format_wants_float(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c != b'%' {
+            continue;
+        }
+        if i < bytes.len() && bytes[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0' | b'\'') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        while i < bytes.len() && matches!(bytes[i], b'h' | b'l' | b'L' | b'j' | b'z' | b't') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            let conv = bytes[i];
+            i += 1;
+            if is_float_conv(conv) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct FmtScan<'a> {
+    strings: &'a [(String, Vec<u8>)],
+    hit: bool,
+}
+
+impl<'a> FmtScan<'a> {
+    fn literal(&self, n: &Node) -> Option<&'a [u8]> {
+        match &n.kind {
+            NodeKind::Str(label) => self
+                .strings
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, b)| b.as_slice()),
+            NodeKind::Cast(inner) => self.literal(inner),
+            _ => None,
+        }
+    }
+
+    fn expr(&mut self, n: &Node) {
+        if self.hit {
+            return;
+        }
+        match &n.kind {
+            NodeKind::Call { name, args, .. } => {
+                if let Some(slot) = is_vararg_print(name) {
+                    match args.get(slot).and_then(|a| self.literal(a)) {
+                        Some(bytes) => {
+                            if format_wants_float(bytes) {
+                                self.hit = true;
+                            }
+                        }
+                        // Not a literal: the conversion set is unknowable here.
+                        None => self.hit = true,
+                    }
+                }
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            NodeKind::CallInd { callee, args, .. } => {
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            NodeKind::FuncAddr(name) => {
+                if is_vararg_print(name).is_some() {
+                    self.hit = true;
+                }
+            }
+            NodeKind::Assign { lhs, rhs } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            NodeKind::Bin { lhs, rhs, .. }
+            | NodeKind::Comma(lhs, rhs)
+            | NodeKind::LogAnd(lhs, rhs)
+            | NodeKind::LogOr(lhs, rhs) => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            NodeKind::Un { e, .. }
+            | NodeKind::Cast(e)
+            | NodeKind::Deref(e)
+            | NodeKind::Addr(e)
+            | NodeKind::IncDec { e, .. }
+            | NodeKind::Member { base: e, .. } => self.expr(e),
+            NodeKind::Cond { c, a, b } => {
+                self.expr(c);
+                self.expr(a);
+                self.expr(b);
+            }
+            NodeKind::StmtExpr { body, result } => {
+                for st in body {
+                    self.stmt(st);
+                }
+                if let Some(r) = result {
+                    self.expr(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        if self.hit {
+            return;
+        }
+        match s {
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::Asm(a) => {
+                for op in a.outputs.iter().chain(a.inputs.iter()) {
+                    if let Some(e) = &op.expr {
+                        self.expr(e);
+                    }
+                }
+            }
+            Stmt::Return(Some(e)) => self.expr(e),
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Null => {}
+            Stmt::If { c, t, e } => {
+                self.expr(c);
+                self.stmt(t);
+                if let Some(e) = e {
+                    self.stmt(e);
+                }
+            }
+            Stmt::While { c, body } => {
+                self.expr(c);
+                self.stmt(body);
+            }
+            Stmt::DoWhile { body, c } => {
+                self.stmt(body);
+                self.expr(c);
+            }
+            Stmt::For {
+                init,
+                cond,
+                inc,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.stmt(i);
+                }
+                if let Some(c) = cond {
+                    self.expr(c);
+                }
+                if let Some(i) = inc {
+                    self.expr(i);
+                }
+                self.stmt(body);
+            }
+            Stmt::Block(list) => {
+                for st in list {
+                    self.stmt(st);
+                }
+            }
+            Stmt::Switch { c, body, .. } => {
+                self.expr(c);
+                self.stmt(body);
+            }
+            Stmt::Case(_) | Stmt::Label(_) | Stmt::Goto(_) => {}
+        }
+    }
+}
+
+/// True when the program formats a floating point value through the printf
+/// family, or does something the analysis cannot see through.
+pub fn wants_float_printf(prog: &Program) -> bool {
+    let mut w = FmtScan {
+        strings: &prog.strings,
+        hit: false,
+    };
+    for f in &prog.funcs {
+        w.stmt(&f.body);
+        if w.hit {
+            return true;
+        }
+    }
+    for g in &prog.globals {
+        if let Some(init) = &g.init {
+            for (_, item) in &init.items {
+                if let InitItem::Sym(name) = item {
+                    if is_vararg_print(name).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// True when the expression denotes a place whose address can be taken
 pub fn is_lvalue_node(e: &Node) -> bool {
     matches!(

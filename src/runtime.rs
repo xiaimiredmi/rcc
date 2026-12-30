@@ -401,10 +401,8 @@ mainCRTStartup:
   mov __rcc_argc(%rip), %ecx
   mov __rcc_argv(%rip), %rdx
   call main
-  mov %eax, 32(%rsp)
-  call __rcc_flush
-  mov 32(%rsp), %ecx
-  call *__imp_ExitProcess(%rip)
+  mov %eax, %ecx
+  call exit
   hlt
 
 .globl _exit
@@ -1155,7 +1153,10 @@ static int __fmt_oct(char *buf, int cap, int pos, long v, int w, int lj, int alt
     return pos;
 }
 
-#ifdef __RCC_FLOAT__
+// The floating point conversions of the formatter (%e/%f/%g) are only compiled
+// in when the translation units actually ask for one: they are the largest part
+// of the runtime and a program that only prints integers should not carry them.
+#ifdef __RCC_PF_FLOAT__
 static void __rcc_argd(int i, double *out) {
 #ifdef __RCC_I386__
     // cdecl: doubles sit in the stack argument area, eight bytes each
@@ -1762,7 +1763,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
         if (conv == 0) break;
         fmt = fmt + 1;
 
-#ifdef __RCC_FLOAT__
+#ifdef __RCC_PF_FLOAT__
         // Float conversion: the argument comes from the saved xmm area and does
         // not consume an integer argument slot
         if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
@@ -2876,6 +2877,23 @@ static void __rcc_win_environ(void)
     __rcc_env_vec[n] = (char *)0;
     __rcc_environ = __rcc_env_vec;
 }
+
+// Windows environment variable names are case-insensitive, and the block keeps
+// whatever case the variable was created with ("Path", not "PATH"), so getenv
+// has to compare without regard to case - exactly what the system CRT does.
+static int __rcc_ncaseeq(char *a, char *b, long n) {
+    long i = 0;
+    while (i < n) {
+        int ca = a[i];
+        int cb = b[i];
+        if (ca >= 65 && ca <= 90) ca = ca + 32;
+        if (cb >= 65 && cb <= 90) cb = cb + 32;
+        if (ca != cb) return 0;
+        if (ca == 0) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
 #endif
 
 char *getenv(char *name) {
@@ -2888,9 +2906,15 @@ char *getenv(char *name) {
     nl = __sl(name);
     e = __rcc_environ;
     while (*e) {
+#ifdef __RCC_WIN__
+        if (__rcc_ncaseeq(*e, name, nl) && (*e)[nl] == '=') {
+            return *e + nl + 1;
+        }
+#else
         if (strncmp(*e, name, nl) == 0 && (*e)[nl] == '=') {
             return *e + nl + 1;
         }
+#endif
         e = e + 1;
     }
     return (char *)0;
@@ -4513,6 +4537,156 @@ char *ctime(long long *t) {
 }
 "#;
 
+/// One entry point of the hand-written assembly runtime, together with every
+/// label it defines. The assembly is split at `.globl` so each wrapper can be
+/// dropped separately: the printf and scanf shims alone drag the whole
+/// formatter into every executable that never prints anything.
+struct AsmChunk {
+    section: String,
+    text: String,
+    names: Vec<String>,
+}
+
+fn is_section_directive(t: &str) -> bool {
+    t.starts_with(".text")
+        || t.starts_with(".data")
+        || t.starts_with(".rodata")
+        || t.starts_with(".bss")
+        || t.starts_with(".tdata")
+        || t.starts_with(".tbss")
+        || t.starts_with(".section")
+}
+
+/// `name:` on a line of its own, i.e. a label rather than an instruction.
+fn label_of(line: &str) -> Option<&str> {
+    if line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let idx = line.find(':')?;
+    let name = &line[..idx];
+    if name.is_empty() {
+        return None;
+    }
+    let ok = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$');
+    if ok {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Split the assembly runtime into a preamble plus one chunk per `.globl`. The
+/// preamble holds the section directives and the data definitions that come
+/// before the first entry point, and is always kept.
+fn split_asm(src: &str) -> (String, Vec<AsmChunk>) {
+    let mut preamble = String::new();
+    let mut chunks: Vec<AsmChunk> = Vec::new();
+    let mut section = String::from(".text");
+    for line in src.lines() {
+        let t = line.trim_start();
+        if is_section_directive(t) {
+            section = t.to_string();
+        }
+        let global = t.starts_with(".globl ") || t.starts_with(".global ");
+        if global {
+            chunks.push(AsmChunk {
+                section: section.clone(),
+                text: String::new(),
+                names: Vec::new(),
+            });
+        }
+        if chunks.is_empty() {
+            preamble.push_str(line);
+            preamble.push('\n');
+            continue;
+        }
+        let c = chunks.last_mut().unwrap();
+        c.text.push_str(line);
+        c.text.push('\n');
+        if let Some(l) = label_of(line) {
+            c.names.push(l.to_string());
+        }
+        if global {
+            let n = t[7..]
+                .trim()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if !n.is_empty() {
+                c.names.push(n.to_string());
+            }
+        }
+    }
+    (preamble, chunks)
+}
+
+/// Keep only the assembly chunks reachable from `roots`, so an entry point the
+/// program never names (say `scanf`) costs nothing. Chunks are matched by the
+/// labels they define, and reachability follows the identifiers each chunk
+/// mentions, which is enough for hand-written assembly that only calls and
+/// loads named symbols.
+fn pick_asm(src: &str, roots: &std::collections::BTreeSet<String>) -> String {
+    let (preamble, chunks) = split_asm(src);
+    let mut owner: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (i, c) in chunks.iter().enumerate() {
+        for n in &c.names {
+            owner.insert(n.as_str(), i);
+        }
+    }
+    let mut keep = vec![false; chunks.len()];
+    let mut work: Vec<usize> = Vec::new();
+    for (i, c) in chunks.iter().enumerate() {
+        if c.names.iter().any(|n| roots.contains(n)) {
+            work.push(i);
+        }
+    }
+    while let Some(i) = work.pop() {
+        if keep[i] {
+            continue;
+        }
+        keep[i] = true;
+        let text = chunks[i].text.clone();
+        let mut tok = String::new();
+        for ch in text.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                tok.push(ch);
+                continue;
+            }
+            if !tok.is_empty() {
+                if let Some(j) = owner.get(tok.as_str()) {
+                    if !keep[*j] {
+                        work.push(*j);
+                    }
+                }
+                tok.clear();
+            }
+        }
+        if !tok.is_empty() {
+            if let Some(j) = owner.get(tok.as_str()) {
+                if !keep[*j] {
+                    work.push(*j);
+                }
+            }
+        }
+    }
+    let mut out = preamble;
+    let mut current = String::new();
+    for (i, c) in chunks.iter().enumerate() {
+        if !keep[i] {
+            continue;
+        }
+        if c.section != current {
+            out.push_str(&c.section);
+            out.push('\n');
+            current = c.section.clone();
+        }
+        out.push_str(&c.text);
+    }
+    out
+}
+
 /// Compile and assemble the built-in runtime, returning object fragments.
 ///
 /// `needed` names the symbols the caller's objects and crt0 refer to. When it is
@@ -4528,7 +4702,24 @@ pub fn objects(
 ) -> Result<Vec<Object>, String> {
     let mut out: Vec<Object> = Vec::new();
 
-    let crt = match abi {
+    // First pass over the assembly runtime: keep only the entry points the
+    // translation units name, so a program that never prints does not drag in
+    // the printf shim (and through it the formatter). The roots for the C
+    // library are then taken from this selected crt0, not from the full one.
+    let crt = match (&needed, abi) {
+        (Some(n), Abi::SysV) => {
+            let mut r = (*n).clone();
+            r.insert("_start".to_string());
+            let src = format!("{}\n{}", pick_asm(CRT_SYSV, &r), ATOMIC_SYSV_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
+        (Some(n), Abi::Win64) => {
+            let mut r = (*n).clone();
+            r.insert("mainCRTStartup".to_string());
+            let src = format!("{}\n{}", pick_asm(CRT_WIN, &r), ATOMIC_WIN64_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
+        _ => match abi {
         Abi::SysV => {
             let src = format!("{}\n{}", CRT_SYSV, ATOMIC_SYSV_ASM);
             assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
@@ -4548,6 +4739,7 @@ pub fn objects(
         Abi::I386 => crate::x86::crt().map_err(|e| format!("runtime crt0 (i386): {}", e))?,
         Abi::Arm7 => crate::a32::crt().map_err(|e| format!("runtime crt0 (armv7): {}", e))?,
         Abi::Win32 => crate::x86::crt_win32().map_err(|e| format!("runtime crt0 (win32): {}", e))?,
+        },
     };
     // Everything crt0 itself refers to is a root as well, otherwise a program
     // whose main never calls, say, exit() would lose the runtime startup path.
@@ -4566,16 +4758,20 @@ pub fn objects(
     out.push(crt);
 
     let src_hash = crate::rtcache::hash64(LIBC.as_bytes());
-    if let Some(set) = &roots {
-        if let Some(obj) = crate::rtcache::load(abi, src_hash, set) {
-            if verbose {
+    let cached = match &roots {
+        Some(set) => {
+            let c = crate::rtcache::load(abi, src_hash, set);
+            if c.is_some() && verbose {
                 eprintln!("rcc: runtime libc from cache ({} symbols)", set.len());
             }
-            out.push(obj);
-            return Ok(out);
+            c
         }
-    }
+        None => None,
+    };
 
+    let obj = match cached {
+        Some(o) => o,
+        None => {
     let mut pp = Preprocessor::new(include_dirs.to_vec());
     // Only the x86-64 Unix backend saves xmm0..7 in crt, so %f really works
     // there
@@ -4585,6 +4781,16 @@ pub fn objects(
             | Abi::I386 | Abi::Arm7 | Abi::Win32
     ) {
         pp.define("__RCC_FLOAT__", "1");
+    }
+    // The %e/%f/%g half of the formatter is only built when the program can
+    // reach it; `__rcc_pf_float` is a pseudo symbol the front end adds to the
+    // needed set. Without it the runtime drops several kilobytes of code.
+    let pf_float = match &roots {
+        Some(set) => set.contains("__rcc_pf_float"),
+        None => true,
+    };
+    if pf_float {
+        pp.define("__RCC_PF_FLOAT__", "1");
     }
     if matches!(abi, Abi::Win64 | Abi::Win32) {
         pp.define("__RCC_WIN__", "1");
@@ -4613,7 +4819,7 @@ pub fn objects(
     if let Some(set) = &roots {
         crate::rtcache::prune(&mut prog, set);
     }
-    let obj = if matches!(abi, Abi::I386 | Abi::Win32) {
+    let built = if matches!(abi, Abi::I386 | Abi::Win32) {
         crate::codegen_386::Codegen386::new()
             .gen_program(&prog)
             .map_err(|e| format!("codegen (i386): {}", e))?
@@ -4635,14 +4841,52 @@ pub fn objects(
         assembler::assemble(&asm).map_err(|e| format!("runtime libc (assemble): {}", e))?
     };
     if let Some(set) = &roots {
-        crate::rtcache::store(abi, src_hash, set, &obj);
+        crate::rtcache::store(abi, src_hash, set, &built);
     }
+    built
+        }
+    };
+
+    // The C library calls back into the assembly runtime for a handful of entry
+    // points (std handles, errno, ...). With the pruned library in hand, select
+    // the assembly chunks again using those calls as extra roots, then swap the
+    // fully assembled crt0 for the selected one: a program that never prints
+    // must not carry the printf shim.
+    let full = out.remove(0);
+    let crt = match (&roots, abi) {
+        (Some(set), Abi::SysV) => {
+            let mut extra = set.clone();
+            for f in obj.fixups.iter() {
+                if !obj.labels.contains_key(&f.sym) {
+                    extra.insert(f.sym.clone());
+                }
+            }
+            extra.insert("_start".to_string());
+            let src = format!("{}\n{}", pick_asm(CRT_SYSV, &extra), ATOMIC_SYSV_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
+        (Some(set), Abi::Win64) => {
+            let mut extra = set.clone();
+            for f in obj.fixups.iter() {
+                if !obj.labels.contains_key(&f.sym) {
+                    extra.insert(f.sym.clone());
+                }
+            }
+            extra.insert("mainCRTStartup".to_string());
+            if verbose {
+                eprintln!("rcc: runtime crt0 pruned to {} entry points", extra.len());
+            }
+            let src = format!("{}\n{}", pick_asm(CRT_WIN, &extra), ATOMIC_WIN64_ASM);
+            assembler::assemble(&src).map_err(|e| format!("runtime crt0: {}", e))?
+        }
+        _ => full,
+    };
+    out.push(crt);
     out.push(obj);
     Ok(out)
 }
 
 /// Helpers the compiler emits calls to. A dynamically linked program takes its
-/// C library from the system, so only these internal helpers are linked in.
 const HELPERS_SYSV: &str = r#"
 struct rcc_dr { unsigned long qh; unsigned long ql; unsigned long rh; unsigned long rl; };
 
