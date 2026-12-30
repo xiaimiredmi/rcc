@@ -501,6 +501,10 @@ __rcc_SetFilePointer:
 __rcc_GetLastError:
   jmp *__imp_GetLastError(%rip)
 
+.globl __rcc_GetTickCount64
+__rcc_GetTickCount64:
+  jmp *__imp_GetTickCount64(%rip)
+
 .globl __sys_write
 __sys_write:
   push %rbp
@@ -910,6 +914,7 @@ void _exit(int code);
 void __rcc_divzero(void);
 int __rcc_format2(char *buf, int cap, char *fmt);
 int __rcc_vprintf2(char *fmt);
+int __rcc_vscan(char *fmt);
 long __rcc_stdout_fd = 1;
 static long __rcc_write_fd(long fd, char *buf, long n);
 long *__rcc_regs;
@@ -2240,11 +2245,19 @@ int timespec_get(struct timespec *ts, int base) {
     return 0;
 }
 
+#ifdef __RCC_WIN64__
+unsigned long long __rcc_GetTickCount64(void);
+#endif
+
 long clock(void) {
 #ifdef __RCC_X64__
     struct timespec ts;
     if (__sys_clock_gettime(2, &ts) != 0) return -1;
     return ts.tv_sec * 1000000L + ts.tv_nsec / 1000L;
+#elif defined(__RCC_WIN64__)
+    /* Windows measures process time in wall-clock milliseconds; CLOCKS_PER_SEC
+       is 1000, so one tick is one clock unit. */
+    return (long)__rcc_GetTickCount64();
 #else
     return -1;
 #endif
@@ -2571,49 +2584,18 @@ int atoi(char *s) {
     return v * sign;
 }
 
-long strtol(char *s, char **end, int base) {
-    int sign = 1;
-    long v = 0;
-    char *p = s;
+static char *__rcc_skip_space(char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '\f' || *p == '\r') {
+        p = p + 1;
+    }
+    return p;
+}
+
+/* Consume the digits of a number in `base`, leaving `*end` on the first
+   character that is not one of them. */
+static unsigned long __rcc_digits(char *p, int base, char **end) {
     int d;
-    if (base == 0) base = 10;
-    while (*p == ' ' || *p == '\t' || *p == '\n') p = p + 1;
-    if (*p == '-') {
-        sign = -1;
-        p = p + 1;
-    } else if (*p == '+') {
-        p = p + 1;
-    }
-    while (*p) {
-        if (*p >= 48 && *p <= 57) d = (int)(*p) - 48;
-        else if (*p >= 97 && *p <= 122) d = (int)(*p) - 97 + 10;
-        else if (*p >= 65 && *p <= 90) d = (int)(*p) - 65 + 10;
-        else break;
-        if (d >= base) break;
-        v = v * base + d;
-        p = p + 1;
-    }
-    if (end) *end = p;
-    return v * sign;
-}
-
-long atol(char *s) {
-    return strtol(s, 0, 10);
-}
-
-unsigned long strtoul(char *s, char **end, int base) {
-    int sign = 1;
     unsigned long v = 0;
-    char *p = s;
-    int d;
-    if (base == 0) base = 10;
-    while (*p == ' ' || *p == '\t' || *p == '\n') p = p + 1;
-    if (*p == '-') {
-        sign = -1;
-        p = p + 1;
-    } else if (*p == '+') {
-        p = p + 1;
-    }
     while (*p) {
         if (*p >= 48 && *p <= 57) d = (int)(*p) - 48;
         else if (*p >= 97 && *p <= 122) d = (int)(*p) - 97 + 10;
@@ -2624,7 +2606,77 @@ unsigned long strtoul(char *s, char **end, int base) {
         p = p + 1;
     }
     if (end) *end = p;
-    if (sign < 0) v = 0 - v;
+    return v;
+}
+
+/* Resolve `base == 0` the way the standard says: a 0x prefix means 16, a
+   leading 0 means 8, anything else is 10. A base of 16 also accepts 0x, which
+   is what glibc, the MSVC runtime and musl all do. Returns the digit start. */
+static char *__rcc_int_start(char *p, int *base) {
+    if (*base == 0) {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            *base = 16;
+            return p + 2;
+        }
+        if (p[0] == '0') {
+            *base = 8;
+            return p;
+        }
+        *base = 10;
+        return p;
+    }
+    if (*base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) return p + 2;
+    if (*base == 2 && p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) return p + 2;
+    return p;
+}
+
+long strtol(char *s, char **end, int base) {
+    int sign = 1;
+    char *p;
+    char *start;
+    unsigned long v;
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (end) *end = s;
+        return 0;
+    }
+    p = __rcc_skip_space(s);
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    start = __rcc_int_start(p, &base);
+    v = __rcc_digits(start, base, end);
+    if (end && *end == start) *end = s;
+    if (sign < 0) return (long)(0UL - v);
+    return (long)v;
+}
+
+long atol(char *s) {
+    return strtol(s, 0, 10);
+}
+
+unsigned long strtoul(char *s, char **end, int base) {
+    int sign = 1;
+    char *p;
+    char *start;
+    unsigned long v;
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (end) *end = s;
+        return 0;
+    }
+    p = __rcc_skip_space(s);
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    start = __rcc_int_start(p, &base);
+    v = __rcc_digits(start, base, end);
+    if (end && *end == start) *end = s;
+    if (sign < 0) v = 0UL - v;
     return v;
 }
 
@@ -2829,6 +2881,7 @@ long __rcc_DeleteFileA(char *name);
 long __rcc_MoveFileA(char *old, char *newp);
 long __rcc_SetFilePointer(long h, long dist, long *high, long method);
 long __rcc_GetLastError(void);
+unsigned long long __rcc_GetTickCount64(void);
 #else
 long __sys_open(char *path, int flags);
 long __sys_close(long fd);
@@ -2859,7 +2912,7 @@ FILE *stderr;
  * time instead of with static initialisers. Every stdio entry point calls this
  * before it touches a FILE pointer, and _start calls it once before main. */
 static int __rcc_stdio_ready;
-static int __rcc_errno;
+static int __rcc_errno_store;
 void __rcc_stdio_setup(void) {
     if (__rcc_stdio_ready != 0) return;
     __rcc_stdio_ready = 1;
@@ -2880,25 +2933,42 @@ void *__acrt_iob_func(int idx) {
 /* open a file: m = 0 read-only / 1 write (truncate) / 2 append */
 static long __rcc_open(char *path, int m) {
 #ifdef __RCC_WIN__
+    /* GENERIC_READ is always granted: a stream opened with '+' must read too,
+       and Windows is happy to hand out read+write access for the same call. */
     long access = 0x80000000;
     long disp = 3;
     long h;
-    if (m != 0) access = 0xC0000000;
-    if (m == 1) disp = 2;
-    if (m == 2) disp = 4;
+    if (m == 3) access = 0xC0000000;
+    if (m == 1 || m == 4) {
+        access = 0xC0000000;
+        disp = 2;
+    }
+    if (m == 2 || m == 5) {
+        access = 0xC0000000;
+        disp = 4;
+    }
     h = __rcc_CreateFileA(path, access, 3, 0, disp, 128, 0);
     if (h == -1) {
-        __rcc_errno = (int)__rcc_GetLastError();
+        __rcc_errno_store = (int)__rcc_GetLastError();
         return -1;
+    }
+    /* OPEN_ALWAYS leaves the pointer at the start; append modes belong at the
+       end of the existing data. */
+    if (m == 2 || m == 5) {
+        long hi = 0;
+        __rcc_SetFilePointer(h, 0, &hi, 2);
     }
     return h;
 #else
     long r;
     if (m == 0) r = __sys_open(path, 0);
     else if (m == 1) r = __sys_open(path, 577);
-    else r = __sys_open(path, 1089);
+    else if (m == 2) r = __sys_open(path, 1089);
+    else if (m == 3) r = __sys_open(path, 2);
+    else if (m == 4) r = __sys_open(path, 578);
+    else r = __sys_open(path, 1090);
     if (r < 0) {
-        __rcc_errno = (int)(-r);
+        __rcc_errno_store = (int)(-r);
         return -1;
     }
     return r;
@@ -2961,11 +3031,20 @@ static long __rcc_close(long fd) {
 FILE *fopen(char *path, char *mode) {
     int m = 0;
     int i = 0;
+    int plus = 0;
     long fd;
     struct _RCC_FILE *f;
     char c = *mode;
-    if (c == 'w') m = 1;
-    if (c == 'a') m = 2;
+    char *q = mode;
+    /* A '+' anywhere in the mode string makes the stream read-write; the
+       position of the letter chooses create/truncate/append. */
+    while (*q) {
+        if (*q == '+') plus = 1;
+        q = q + 1;
+    }
+    if (c == 'w') m = plus ? 4 : 1;
+    else if (c == 'a') m = plus ? 5 : 2;
+    else if (plus) m = 3;
     while (i < 16 && __rcc_file_used[i] != 0) i = i + 1;
     if (i >= 16) return (FILE *)0;
     fd = __rcc_open(path, m);
@@ -3262,6 +3341,121 @@ int fprintf(FILE *fp, char *fmt) {
     (void)fp;
     (void)fmt;
     return -1;
+}
+
+int vprintf(char *fmt, void *ap) {
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vfprintf(FILE *fp, char *fmt, void *ap) {
+    (void)fp;
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vsprintf(char *buf, char *fmt, void *ap) {
+    (void)buf;
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vsnprintf(char *buf, unsigned long n, char *fmt, void *ap) {
+    (void)buf;
+    (void)n;
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vscanf(char *fmt, void *ap) {
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vfscanf(FILE *fp, char *fmt, void *ap) {
+    (void)fp;
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+
+int vsscanf(char *str, char *fmt, void *ap) {
+    (void)str;
+    (void)fmt;
+    (void)ap;
+    return -1;
+}
+#endif
+
+#ifdef __RCC_X64__
+/* A va_list on System V is {unsigned gp_offset; unsigned fp_offset; void
+ * *overflow_arg_area; void *reg_save_area;}. The formatter walks the state the
+ * fixed-arity shims (printf, fprintf, scanf ...) build out of their own
+ * arguments, so a v* entry point only has to point that state at the caller's
+ * save area and it gets the same walk for free. */
+static void __rcc_va_prime(void *ap) {
+    unsigned long *w = (unsigned long *)ap;
+    unsigned long gp = w[0] & 0xffffffffUL;
+    unsigned long fp = (w[0] >> 32) & 0xffffffffUL;
+    char *overflow = (char *)w[1];
+    char *save = (char *)w[2];
+    int n = 0;
+    __rcc_regs = (long *)(save + gp);
+    __rcc_nreg = (int)((48 - gp) / 8);
+    __rcc_rbase = 0;
+    __rcc_stk = (long *)overflow;
+    __rcc_fi0 = 0;
+    while (n < 8 && fp + (unsigned long)(n * 16) < 176) {
+        __rcc_fregs[n] = *(double *)(save + fp + n * 16);
+        n = n + 1;
+    }
+    __rcc_nfreg = n;
+}
+
+int vprintf(char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    return __rcc_vprintf2(fmt);
+}
+
+int vfprintf(FILE *fp, char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    return __rcc_vfprintf2(fp->fd, fmt);
+}
+
+int vsprintf(char *buf, char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    return __rcc_format2(buf, 2000000000, fmt);
+}
+
+int vsnprintf(char *buf, unsigned long n, char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    return __rcc_format2(buf, (int)n, fmt);
+}
+
+int vscanf(char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    __rcc_scan_mode = 0;
+    __rcc_scan_src = 0;
+    return __rcc_vscan(fmt);
+}
+
+int vfscanf(FILE *fp, char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    __rcc_scan_mode = 2;
+    __rcc_scan_src = (char *)fp;
+    return __rcc_vscan(fmt);
+}
+
+int vsscanf(char *str, char *fmt, void *ap) {
+    __rcc_va_prime(ap);
+    __rcc_scan_mode = 1;
+    __rcc_scan_src = str;
+    return __rcc_vscan(fmt);
 }
 #endif
 
@@ -3571,10 +3765,10 @@ void perror(char *s) {
     char *m;
     long n;
     m = "error";
-    if (__rcc_errno == 2) m = "No such file or directory";
-    if (__rcc_errno == 3) m = "No such file or directory";
-    if (__rcc_errno == 5) m = "Permission denied";
-    if (__rcc_errno == 32) m = "Permission denied";
+    if (__rcc_errno_store == 2) m = "No such file or directory";
+    if (__rcc_errno_store == 3) m = "No such file or directory";
+    if (__rcc_errno_store == 5) m = "Permission denied";
+    if (__rcc_errno_store == 32) m = "Permission denied";
     if (s && *s) {
         n = 0;
         while (s[n]) n = n + 1;
@@ -4284,8 +4478,19 @@ char *ctime(long long *t) {
 }
 "#;
 
-/// Compile and assemble the built-in runtime, returning object fragments
-pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<Object>, String> {
+/// Compile and assemble the built-in runtime, returning object fragments.
+///
+/// `needed` names the symbols the caller's objects and crt0 refer to. When it is
+/// given, the parsed C library is pruned to the functions and variables that are
+/// actually reachable from those names, which keeps every produced executable
+/// small; the pruned object is also cached on disk so a later build with the same
+/// symbol set skips preprocess/parse/codegen/assemble entirely.
+pub fn objects(
+    abi: Abi,
+    include_dirs: &[PathBuf],
+    verbose: bool,
+    needed: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<Object>, String> {
     let mut out: Vec<Object> = Vec::new();
 
     let crt = match abi {
@@ -4309,7 +4514,32 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
         Abi::Arm7 => crate::a32::crt().map_err(|e| format!("runtime crt0 (armv7): {}", e))?,
         Abi::Win32 => crate::x86::crt_win32().map_err(|e| format!("runtime crt0 (win32): {}", e))?,
     };
+    // Everything crt0 itself refers to is a root as well, otherwise a program
+    // whose main never calls, say, exit() would lose the runtime startup path.
+    let roots = match needed {
+        Some(n) => {
+            let mut set = n.clone();
+            for f in crt.fixups.iter() {
+                if !crt.labels.contains_key(&f.sym) {
+                    set.insert(f.sym.clone());
+                }
+            }
+            Some(set)
+        }
+        None => None,
+    };
     out.push(crt);
+
+    let src_hash = crate::rtcache::hash64(LIBC.as_bytes());
+    if let Some(set) = &roots {
+        if let Some(obj) = crate::rtcache::load(abi, src_hash, set) {
+            if verbose {
+                eprintln!("rcc: runtime libc from cache ({} symbols)", set.len());
+            }
+            out.push(obj);
+            return Ok(out);
+        }
+    }
 
     let mut pp = Preprocessor::new(include_dirs.to_vec());
     // Only the x86-64 Unix backend saves xmm0..7 in crt, so %f really works
@@ -4341,10 +4571,13 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
     let toks = pp
         .preprocess_str(LIBC, "<rcc-runtime>")
         .map_err(|e| format!("runtime libc (preprocess): {}", e))?;
-    let prog = Parser::new(toks, abi, false)
+    let mut prog = Parser::new(toks, abi, false)
         .runtime_lp64()
         .parse_program()
         .map_err(|e| format!("runtime libc (parse): {}", e))?;
+    if let Some(set) = &roots {
+        crate::rtcache::prune(&mut prog, set);
+    }
     let obj = if matches!(abi, Abi::I386 | Abi::Win32) {
         crate::codegen_386::Codegen386::new()
             .gen_program(&prog)
@@ -4366,6 +4599,9 @@ pub fn objects(abi: Abi, include_dirs: &[PathBuf], verbose: bool) -> Result<Vec<
         }
         assembler::assemble(&asm).map_err(|e| format!("runtime libc (assemble): {}", e))?
     };
+    if let Some(set) = &roots {
+        crate::rtcache::store(abi, src_hash, set, &obj);
+    }
     out.push(obj);
     Ok(out)
 }

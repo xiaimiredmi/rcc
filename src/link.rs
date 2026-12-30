@@ -344,9 +344,15 @@ pub fn write_elf_machine(m: &Merged, entry: &str, out: &str, machine: u16) -> Re
         let p_addr = vaddr(*sec, *off) as i64;
         let value = match kind {
             FixKind::TpOff32 => {
-                m.tpoff(sym)
-                    .ok_or_else(|| format!("'{}' is not a thread-local symbol", sym))?
-                    + addend
+                m.tpoff(sym).ok_or_else(|| {
+                    match m.sym(sym) {
+                        Some((s, _)) => format!(
+                            "'{}' is not a thread-local symbol (it lives in section {})",
+                            sym, s
+                        ),
+                        None => format!("'{}' is not a thread-local symbol (not defined)", sym),
+                    }
+                })? + addend
             }
             FixKind::Abs64 | FixKind::Abs32 | FixKind::Pc32 | FixKind::Plt32 => {
                 if ssec == SEC_TDATA || ssec == SEC_TBSS {

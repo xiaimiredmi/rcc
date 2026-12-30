@@ -15,6 +15,7 @@ mod codegen;
 mod diag;
 mod lexer;
 mod link;
+mod rtcache;
 mod macho;
 mod parser;
 mod preprocess;
@@ -215,7 +216,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.21";
+const VERSION: &str = "1.4.22";
 const BUILD_ID: &str = "2026-12-30";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -1416,12 +1417,32 @@ fn run(args: &[String]) -> Result<(), String> {
         // imports the C library instead of carrying a copy. -static, -nostdlib and
         // every other ABI keep the self-contained runtime.
         let dynamic = !o.nostdlib && !o.static_link && o.abi == Abi::SysV;
+        // Symbols the translation units need from the C library. The runtime is
+        // pruned to exactly these, so a program that never touches <string.h>
+        // does not carry strcpy.
+        let needed = {
+            let mut defined: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            for ob in int_objs.iter() {
+                for name in ob.labels.keys() {
+                    defined.insert(name.as_str());
+                }
+            }
+            let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for ob in int_objs.iter() {
+                for f in ob.fixups.iter() {
+                    if !f.sym.starts_with(".L") && !defined.contains(f.sym.as_str()) {
+                        set.insert(f.sym.clone());
+                    }
+                }
+            }
+            set
+        };
         let mut all = if o.nostdlib {
             Vec::new()
         } else if dynamic {
             runtime::helpers(o.abi)?
         } else {
-            runtime::objects(o.abi, &include_dirs, o.verbose)?
+            runtime::objects(o.abi, &include_dirs, o.verbose, Some(&needed))?
         };
         all.append(&mut int_objs);
         let m = link::merge(&all)?;

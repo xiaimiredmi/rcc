@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.21-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.22-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.21
+rcc --where                             # /usr/lib/rcc/1.4.22
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -616,21 +616,60 @@ a C compiler for the Linux and Windows targets above.
 
 ## Size
 
-| Object | Bytes |
+| Object (1.4.22, `printf("hello world\n")`, `return 0`) | Bytes |
 |---|---|
-| hello world, x86-64, default (dynamic) | 8,528 |
-| hello world, x86-64, `-static` (self-contained) | 82,068 |
-| hello world, x86-64 | 28,688 |
-| hello world, PE | 23,552 |
-| hello world, AArch64 | 32,784 |
-| demo with printf/float/arrays | 40,448 - 61,456 |
-| same as `gcc -O2 -static` | 900,320 |
+| x86-64, default (dynamic) | 8,560 |
+| x86-64, `-static` (self-contained) | 57,444 |
+| Win64 PE32+ | 56,832 |
+| Win32 PE32 | 51,200 |
+| AArch64 `-static` | 65,584 |
+| `examples/bench.c` (printf, malloc, qsort) | 60,416 |
+| `examples/demo_max.c` (float, arrays, structs) | 77,824 |
+| same hello as `gcc -O2 -static` | 900,320 |
 | `gcc -O2 -static` stripped | 819,664 |
 
 With `-static` there is no startup bloat, no libc and no dynamic loader: the
-executable is just your code plus about 4 KB of runtime. The default Linux
-x86-64 build is dynamically linked and about 8 KB, with the C library imported
-from the system.
+executable is just your code plus the part of the runtime it actually calls.
+The default Linux x86-64 build is dynamically linked and about 8 KB, with the C
+library imported from the system.
+
+1.4.22 cut the self-contained image from 82,068 to 57,444 bytes on the same
+program: the built-in libc is no longer linked in whole. Only the functions the
+translation unit can reach are emitted, worked out from the symbol references in
+your object files plus the four helpers the code generator emits on its own
+(`__rcc_divzero`, `__rcc_udiv128`, `__rcc_sdiv128`, `__rcc_vla`). The pruned
+result is cached, so this analysis costs nothing on the next compile.
+
+## Compile time and the runtime cache
+
+The runtime is ~4,000 lines of C. Parsing and assembling it from scratch on
+every compile used to be most of the time spent. 1.4.22 builds it once per
+(target, ABI, header set), prunes it to what is reachable, and keeps the object
+files in a cache directory:
+
+| Platform | Cache location |
+|---|---|
+| Windows | `%LOCALAPPDATA%\rcc\cache` |
+| Linux, macOS | `$XDG_CACHE_HOME/rcc`, else `~/.cache/rcc` |
+
+| Environment variable | Effect |
+|---|---|
+| `RCC_CACHE_DIR` | use this directory instead of the default |
+| `RCC_NO_CACHE=1` | do not read or write the cache at all |
+
+Measured on this Windows x64 machine, `examples/bench.c` (printf, malloc,
+qsort, strtod):
+
+| Compiler | Wall time |
+|---|---|
+| rcc, first compile (cache cold) | 188 ms |
+| rcc, later compiles (cache warm) | 86 ms |
+| clang 18, same file | 451 ms |
+
+The cache holds only object files produced from rcc's own built-in runtime, keyed
+by a hash of that runtime text and the target; a stale or corrupt entry is simply
+ignored and rewritten. `RCC_NO_CACHE=1` is the safe setting for build systems that
+must not touch anything outside the build directory.
 
 ## Linking on Linux x86-64
 
