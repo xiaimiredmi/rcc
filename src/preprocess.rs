@@ -954,7 +954,36 @@ fn detect_guard(toks: &[Token]) -> Option<String> {
     if toks[j + 1].text != "define" || toks[j + 2].text != name {
         return None;
     }
-    Some(name)
+    // The guard has to wrap the whole file. A header may open with an
+    // `#ifndef X` / `#define X` block that only protects a section and then go
+    // on with unguarded text, e.g. <stdarg.h> serving `__need___va_list`; such
+    // a file must stay readable on a second include.
+    let mut depth = 1usize;
+    let mut k = j;
+    while k < n {
+        if toks[k].kind == TokKind::Punct && toks[k].text == "#" && toks[k].at_bol {
+            if let Some(d) = toks.get(k + 1) {
+                match d.text.as_str() {
+                    "if" | "ifdef" | "ifndef" => depth += 1,
+                    "endif" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            // Everything after the closing #endif must be the
+                            // end-of-file marker, nothing else.
+                            let mut t = k + 2;
+                            while t < n && toks[t].kind == TokKind::Eof {
+                                t += 1;
+                            }
+                            return if t >= n { Some(name) } else { None };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        k += 1;
+    }
+    None
 }
 
 /// Marker emitted for `#pragma pack(...)`: `__rcc_pragma_pack ( <args...> )`.

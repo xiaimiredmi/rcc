@@ -143,6 +143,16 @@ fn const_eval(n: &Node) -> Option<i64> {
             let b = const_eval(rhs)?;
             fold(*op, a, b)
         }
+        // A conditional operator is a constant expression as soon as both arms
+        // are, which is how glibc builds the _IS* masks in <ctype.h>. Only the
+        // taken arm is evaluated, so the other one may not fold at all.
+        NodeKind::Cond { c, a, b } => {
+            if const_eval(c)? != 0 {
+                const_eval(a)
+            } else {
+                const_eval(b)
+            }
+        }
         _ => None,
     }
 }
@@ -748,7 +758,7 @@ impl Parser {
             | "_BitInt" | "_Thread_local" | "__thread"
             | "__inline__" | "__inline" | "__const__" | "__volatile__" | "__restrict__"
             | "__extension__" | "__int128" | "__int128_t" | "__uint128_t"
-            | "_Float16" | "_Float32" | "_Float64" | "_Float128" | "_Float32x" | "_Float64x"
+            | "_Float16" | "_Float128"
             | "_Decimal32" | "_Decimal64" | "_Decimal128" => true,
             other => self.typedefs.contains_key(other),
         }
@@ -882,8 +892,12 @@ impl Parser {
                     base = Some(Ty::Void);
                     self.next();
                 }
-                "_Float16" | "_Float32" | "_Float64" | "_Float128" | "_Float32x"
-                | "_Float64x" | "_Decimal32" | "_Decimal64" | "_Decimal128" => {
+                // glibc typedefs these to float/double/long double in
+                // <bits/floatn-common.h> when the compiler does not provide
+                // them natively, so they resolve as ordinary typedef names.
+                // _Float16 (binary16) and _Float128 (binary128) have no
+                // representation here, and _Decimal* is not implemented.
+                "_Float16" | "_Float128" | "_Decimal32" | "_Decimal64" | "_Decimal128" => {
                     return Err(self.err(&format!(
                         "unsupported type: '{}' is not implemented in this build",
                         text

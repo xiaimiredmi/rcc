@@ -1,3 +1,52 @@
+/* <stdarg.h> for rcc.
+
+   Two inclusion modes matter here. A normal #include defines `va_list` and the
+   va_* macros. glibc's <stdio.h> instead defines `__need___va_list` and
+   includes this header only to obtain the `__gnuc_va_list` type that its own
+   prototypes use; the header must hand that type over, clear the request flag
+   and leave the macros for the normal include that follows. So the type lives
+   outside the macro guard and is defined exactly once per translation unit. */
+
+#ifndef _RCC_VA_LIST_TYPE
+#define _RCC_VA_LIST_TYPE
+
+#if defined(__x86_64__) && defined(__linux__) && defined(__rcc__)
+struct __rcc_va_list {
+    unsigned int gp;
+    unsigned int fp;
+    char *over;
+    char *save;
+};
+typedef struct __rcc_va_list __gnuc_va_list[1];
+#elif defined(__aarch64__) && defined(__rcc__)
+struct __rcc_va_a64 {
+    char *__stack;
+    char *__gr_top;
+    char *__vr_top;
+    int __gr_offs;
+    int __vr_offs;
+};
+typedef struct __rcc_va_a64 __gnuc_va_list[1];
+#elif defined(__arm__) && defined(__rcc__)
+struct __rcc_va_arm {
+    char *gp;
+    char *gp_end;
+    char *fp;
+    char *fp_end;
+    char *stk;
+};
+typedef struct __rcc_va_arm __gnuc_va_list[1];
+#elif defined(__GNUC__)
+typedef __builtin_va_list __gnuc_va_list;
+#else
+typedef char *__gnuc_va_list;
+#endif
+
+#endif
+
+#if defined(__need___va_list)
+#undef __need___va_list
+#else
 #ifndef _RCC_STDARG_H
 #define _RCC_STDARG_H
 
@@ -6,13 +55,6 @@
 /* The System V ABI passes unnamed arguments in registers, so the callee keeps
    a register save area and the descriptor below decides where the next
    integer or floating argument comes from. */
-struct __rcc_va_list {
-    unsigned int gp;
-    unsigned int fp;
-    char *over;
-    char *save;
-};
-
 typedef struct __rcc_va_list va_list[1];
 
 #define __rcc_va_p(ap) ((struct __rcc_va_list *)(void *)(ap))
@@ -69,14 +111,6 @@ static void *__rcc_va_fp(struct __rcc_va_list *ap, unsigned long sz) {
 
 /* AAPCS64 hands unnamed arguments over in x0..x7 and v0..v7, so the callee
    spills those registers into its frame and publishes the descriptor below. */
-struct __rcc_va_a64 {
-    char *__stack;
-    char *__gr_top;
-    char *__vr_top;
-    int __gr_offs;
-    int __vr_offs;
-};
-
 typedef struct __rcc_va_a64 va_list[1];
 
 #define __rcc_va_p(ap) ((struct __rcc_va_a64 *)(void *)(ap))
@@ -132,14 +166,6 @@ static void *__rcc_va_fp_a64(struct __rcc_va_a64 *ap, unsigned long sz) {
 /* AAPCS32 hands unnamed arguments over in r0..r3 and d0..d7, so the callee
    keeps copies in its frame and the descriptor below decides which copy the
    next argument comes from. */
-struct __rcc_va_arm {
-    char *gp;
-    char *gp_end;
-    char *fp;
-    char *fp_end;
-    char *stk;
-};
-
 typedef struct __rcc_va_arm va_list[1];
 
 #define __rcc_va_p(ap) ((struct __rcc_va_arm *)(void *)(ap))
@@ -241,4 +267,5 @@ typedef char *va_list;
 
 #endif
 
+#endif
 #endif

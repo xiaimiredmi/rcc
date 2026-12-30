@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.20
+ rcc 1.4.21
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.20-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.21-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.20
+rcc --where                             # /usr/lib/rcc/1.4.21
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.20/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.20/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.20/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.20\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.20\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.21/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.21/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.21/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.21\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.21\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -379,6 +379,58 @@ macro before this #if, or wrap the test in #ifdef`). The regression suite grows
 the two cases (`t111_pragma_pack`, `t112_if_func_macro`) and drops the old
 negative case that pinned the "not implemented" diagnostic; 117 cases pass on
 Linux x86-64.
+
+1.4.21 is about the system headers. With `--host-headers` rcc reads the machine's
+own `<stdio.h>` and friends instead of the bundled copies, and that only works
+when the compiler honours the `__need_*` protocol those headers use. Two pieces
+were missing.
+`<stdarg.h>` now answers `__need___va_list`: a caller may ask for the type
+alone, get `__gnuc_va_list` for the current ABI and still receive the full set of
+`va_start` / `va_arg` / `va_end` / `va_copy` macros from a later plain include.
+glibc's `<stdio.h>` needs exactly that, because when `__GNUC__` is not defined it
+falls back to `<stdarg.h>` and then declares `__gnuc_va_list __arg` in the
+`vprintf` family.
+`<stddef.h>` now answers `__need_size_t`, `__need_ptrdiff_t`, `__need_wchar_t`,
+`__need_wint_t`, `__need_NULL`, `__need_max_align_t` and `__need_offsetof`. It
+also gained `wchar_t` and `wint_t`, which it never had at all, so glibc's
+`<stdlib.h>` could not get past `int mbtowc (wchar_t * restrict, ...)`. Each
+definition carries its own macro, and `size_t` / `ptrdiff_t` pick their width
+from the ABI instead of from `_WIN32` alone, so a 32-bit target no longer gets an
+eight-byte `size_t`.
+The include-guard detector needed one more rule: a header counts as guarded only
+when the `#endif` that closes its `#ifndef` is the last directive in the file.
+`<stddef.h>` opens with a section that serves `__need_*` and only then covers the
+whole file, and the earlier rule would have skipped the whole file on a second
+include, which is why `va_list` used to vanish after a `__need___va_list`
+request.
+Constant expressions accept the conditional operator, which is how glibc builds
+the `_IS*` masks in `<ctype.h>`: `_ISupper = ((0) < 8 ? ((1 << 0) << 8) : ((1
+<< 0) >> 8))` folded to a value before, now it evaluates, and only the arm that
+is taken has to fold.
+`_Float32`, `_Float32x`, `_Float64` and `_Float64x` are no longer refused as
+keywords; they resolve to the typedefs the system headers provide, so `<math.h>`
+parses. `_Float16`, `_Float128` and the `_Decimal` names still produce an
+explicit diagnostic, because the host does not define them for a compiler that
+does not claim `__GNUC__`.
+The caret no longer lands inside a string literal. A name that also appears in a
+format string, as in `printf("sqrtf %.6f\n", (double)sqrtf(a))`, used to be
+underlined where the text is, not where the call is; string literals, character
+literals and comments are now masked out of the search.
+Measured with `--host-headers` on Ubuntu 26.04: `<stdio.h>`, `<stdlib.h>`,
+`<string.h>`, `<math.h>`, `<stdarg.h>`, `<ctype.h>`, `<time.h>`, `<errno.h>`,
+`<limits.h>` and `<unistd.h>` all compile and run, and a program that mixes
+`vprintf`, `va_copy`, `vsnprintf`, `sqrt` / `pow` / `sin` / `log` / `fmod` /
+`floor` / `ceil`, `strtol` and `strcat` prints the same lines as gcc. The
+regression suite grows `t113_va_list` (varargs forwarding, `va_copy`, two passes
+over the same list), `t114_host_headers` (the glibc comparison above, native
+Linux only) and `t115_stddef_need` (the `__need_*` handshake on every target);
+121 cases pass on Linux x86-64.
+`sizeof(_Float32)` is still 8 where gcc says 4, and `sqrtf(2.0f)` still returns
+2.000000 where gcc returns 1.414214: rcc stores `float` as an eight-byte double,
+and the glibc headers now make that visible. This is the remaining item and it
+needs a real four-byte float type in the backends, not a header change.
+
+
 
 ## Kernel compatibility (3.x)
 

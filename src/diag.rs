@@ -674,8 +674,62 @@ fn quoted_after(msg: &str, needle: &str) -> Option<String> {
 /// caret should underline. The token quoted by the message wins; when it is not
 /// on the line, punctuation diagnostics point just past the last character and
 /// everything else falls back to the first non-space column.
-fn locate(line_text: Option<&str>, token: Option<&str>, code: &str) -> (usize, usize) {
-    let text = match line_text {
+/// Mark every character that sits inside a string literal, a character literal
+/// or a comment on one source line. `locate()` uses it so a caret never lands
+/// on text that is not code.
+fn literal_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut i = 0usize;
+    let mut state = 0u8; // 0 code, 1 string, 2 char, 3 block comment
+    while i < chars.len() {
+        let c = chars[i];
+        match state {
+            0 => {
+                if c == '"' {
+                    state = 1;
+                    mask[i] = true;
+                } else if c == '\'' {
+                    state = 2;
+                    mask[i] = true;
+                } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+                    for m in mask.iter_mut().skip(i) {
+                        *m = true;
+                    }
+                    return mask;
+                } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+                    state = 3;
+                    mask[i] = true;
+                }
+            }
+            1 | 2 => {
+                mask[i] = true;
+                if c == '\\' {
+                    if i + 1 < chars.len() {
+                        mask[i + 1] = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (state == 1 && c == '"') || (state == 2 && c == '\'') {
+                    state = 0;
+                }
+            }
+            _ => {
+                mask[i] = true;
+                if c == '*' && chars.get(i + 1) == Some(&'/') {
+                    mask[i + 1] = true;
+                    state = 0;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    mask
+}
+
+fn locate(line_text: Option<&str>, token: Option<&str>, code: &str) -> (usize, usize) {    let text = match line_text {
         Some(t) => t,
         None => return (0, 0),
     };
@@ -684,13 +738,17 @@ fn locate(line_text: Option<&str>, token: Option<&str>, code: &str) -> (usize, u
         if !tok.is_empty() {
             let t: Vec<char> = tok.chars().collect();
             let word = is_ident_start(t[0]);
+            // Text inside a string literal, a character literal or a comment is
+            // not the token the parser saw, so a name that merely appears in a
+            // format string must not be underlined.
+            let quoted = literal_mask(&chars);
             let mut i = 0usize;
             while i + t.len() <= chars.len() {
                 if chars[i..i + t.len()] == t[..] {
                     let before_ok = !word || i == 0 || !is_ident_char(chars[i - 1]);
                     let after_ok =
                         !word || i + t.len() == chars.len() || !is_ident_char(chars[i + t.len()]);
-                    if before_ok && after_ok {
+                    if before_ok && after_ok && !quoted[i] {
                         return (i + 1, t.len());
                     }
                 }

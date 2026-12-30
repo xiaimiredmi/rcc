@@ -71,16 +71,34 @@ typedef long fpos_t;
 #endif
 
 #define EOF (-1)
+/* These follow the C runtime that will actually be linked. glibc reports
+   BUFSIZ 8192 and L_tmpnam 20, the Windows CRT reports 512 and 260; a program
+   that sizes a buffer with L_tmpnam and then calls tmpnam must not be handed a
+   twenty-byte buffer for a full path. */
+#if defined(_WIN32) || defined(_WIN64)
+#define BUFSIZ 512
+#define FOPEN_MAX 20
+#define FILENAME_MAX 260
+#define L_tmpnam 260
+#define TMP_MAX 2147483647
+#else
 #define BUFSIZ 8192
 #define FOPEN_MAX 16
 #define FILENAME_MAX 4096
 #define L_tmpnam 20
 #define TMP_MAX 238328
+#endif
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+#if defined(_WIN32) || defined(_WIN64)
+#define _IOFBF 0
+#define _IOLBF 64
+#define _IONBF 4
+#else
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
+#endif
 
 #endif

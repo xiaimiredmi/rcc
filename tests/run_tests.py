@@ -181,6 +181,27 @@ def one(src, tag):
         return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
     return (name, True, "")
 
+def host_headers_one(src):
+    """Compile a test with --host-headers, so rcc parses this machine's real
+    system headers instead of the bundled ones, and compare with gcc on the very
+    same source. Silent disagreements show up as a diff."""
+    name = os.path.splitext(os.path.basename(src))[0]
+    rbin = os.path.join(OUT, name + ".rcc" + EXT)
+    gbin = os.path.join(OUT, name + ".gcc")
+    rc, so, se = run([RCC] + EXTRA + ["--host-headers", "-o", rbin, src])
+    if rc != 0:
+        return (name, False, "rcc --host-headers compile failed: " + se.strip()[:600])
+    gc, _, ge = run(["gcc", "-std=gnu99", "-w", "-o", gbin, src, "-lm"])
+    if gc != 0:
+        return (name, False, "reference gcc compile failed (test itself is broken): " + ge.strip()[:600])
+    ra, rso, rse = run_product(rbin)
+    ga, gso, gse = run([gbin])
+    if ra != ga:
+        return (name, False, f"exit code differs: rcc={ra} gcc={ga}\nrcc err={rse[:300]}")
+    if rso != gso:
+        return (name, False, f"output differs:\n--- rcc ---\n{rso[:800]}\n--- gcc ---\n{gso[:800]}")
+    return (name, True, "")
+
 def _probe_c23_std():
     """Return the gcc spelling for the C23 reference (-std=c23 on gcc>=14,
     -std=c2x on gcc 13), or None when neither is accepted."""
@@ -600,6 +621,10 @@ def run_t53(src):
 
 def main():
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "t*.c")))
+    # t114 needs this machine's own headers, so it runs through its own route
+    # with --host-headers instead of the bundled include directory.
+    host_files = [f for f in files if os.path.basename(f).startswith("t114_host_headers")]
+    files = [f for f in files if not os.path.basename(f).startswith("t114_host_headers")]
     ok = fail = skip = 0
     # t51 color policy check (diagnostic only, no binary to compare)
     cok, cmsg = color_check()
@@ -616,6 +641,19 @@ def main():
     else:
         fail += 1
         print(f"  FAIL  t110_version\n{vmsg}\n")
+    for f in host_files:
+        base = os.path.splitext(os.path.basename(f))[0]
+        if WIN or TARGET:
+            skip += 1
+            print(f"  SKIP  {base} (host headers belong to this machine)")
+            continue
+        name, good, msg = host_headers_one(f)
+        if good:
+            ok += 1
+            print(f"  PASS  {name}")
+        else:
+            fail += 1
+            print(f"  FAIL  {name}\n{msg}\n")
     for f in files:
         base = os.path.splitext(os.path.basename(f))[0]
         if base in ILP32_SKIP or base in BLOCKED:
@@ -740,6 +778,10 @@ def main():
                 fail += 1
                 print(f"  FAIL  {name}\n{msg}\n")
             continue
+        if base.startswith("t114_host_headers"):
+            skip += 1
+            print(f"  SKIP  {base} (routed through --host-headers)")
+            continue
         if "_c23_" in base:
             if C23_STD is None:
                 skip += 1
@@ -814,7 +856,7 @@ def main():
     else:
         fail += 1; print(f"  FAIL  object-mode\n{err}\n")
 
-    total = len(files) + 4 + len(NEG_CASES)
+    total = len(files) + 6 + len(NEG_CASES)
     print(f"\n{ok} passed, {fail} failed, {total} total")
     sys.exit(1 if fail else 0)
 
