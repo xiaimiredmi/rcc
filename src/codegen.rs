@@ -46,6 +46,14 @@ fn node_refs(n: &Node, out: &mut HashSet<String>) {
             node_refs(a, out);
             node_refs(b, out);
         }
+        // Short-circuit operators keep their operands as plain nodes, so the
+        // reachability scan has to walk them like any other binary operator;
+        // missing this pruned every callee that only appeared on the right of
+        // `&&` or `||` and broke the link with "undefined symbol".
+        NodeKind::LogAnd(a, b) | NodeKind::LogOr(a, b) => {
+            node_refs(a, out);
+            node_refs(b, out);
+        }
         NodeKind::StmtExpr { body, result } => {
             for s in body {
                 stmt_refs(s, out);

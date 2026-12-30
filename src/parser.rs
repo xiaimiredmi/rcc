@@ -973,6 +973,9 @@ impl Parser {
             // and i386 and keeps the aarch64/armv7 ports building.
             if matches!(self.abi, Abi::SysV) {
                 base = Some(Ty::LongDouble);
+            } else if matches!(self.abi, Abi::Win64 | Abi::Win32) {
+                // MSVC's long double *is* double: nothing is lost, so a warning
+                // here would only be noise on a correct program.
             } else if !self.warned_long_double {
                 self.warned_long_double = true;
                 self.program.warnings.push(

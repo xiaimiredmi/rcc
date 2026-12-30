@@ -849,7 +849,7 @@ pub fn write_elf_arm32(m: &Merged, entry: &str, out: &str) -> Result<(), String>
 
 pub const SEC_IDATA: u8 = 4;
 
-const KERNEL32_IMPORTS: [&str; 22] = [
+const KERNEL32_IMPORTS: [&str; 23] = [
     "ExitProcess",
     "GetStdHandle",
     "WriteFile",
@@ -872,6 +872,7 @@ const KERNEL32_IMPORTS: [&str; 22] = [
     "GetProcAddress",
     "FreeLibrary",
     "MultiByteToWideChar",
+    "GetEnvironmentStringsA",
 ];
 
 // A GUI program needs the window manager, so the PE writer imports from

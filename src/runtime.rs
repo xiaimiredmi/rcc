@@ -505,6 +505,10 @@ __rcc_GetLastError:
 __rcc_GetTickCount64:
   jmp *__imp_GetTickCount64(%rip)
 
+.globl __rcc_GetEnvironmentStringsA
+__rcc_GetEnvironmentStringsA:
+  jmp *__imp_GetEnvironmentStringsA(%rip)
+
 .globl __sys_write
 __sys_write:
   push %rbp
@@ -2846,9 +2850,40 @@ void exit(int code) {
     _exit(code);
 }
 
+#ifdef __RCC_WIN__
+// A PE image is not handed an argv/envp pair the way an ELF _start is, so the
+// environment has to be asked for. GetEnvironmentStringsA returns one block of
+// NUL terminated NAME=VALUE strings ending with an empty string; getenv wants
+// an array of pointers, so the block is indexed once and cached.
+static char *__rcc_env_block;
+static char *__rcc_env_vec[512];
+char *__rcc_GetEnvironmentStringsA(void);
+
+static void __rcc_win_environ(void)
+{
+    char *p;
+    int n = 0;
+    if (__rcc_environ) return;
+    if (!__rcc_env_block) __rcc_env_block = __rcc_GetEnvironmentStringsA();
+    if (!__rcc_env_block) return;
+    p = __rcc_env_block;
+    while (*p && n < 511) {
+        __rcc_env_vec[n] = p;
+        n++;
+        while (*p) p++;
+        p++;
+    }
+    __rcc_env_vec[n] = (char *)0;
+    __rcc_environ = __rcc_env_vec;
+}
+#endif
+
 char *getenv(char *name) {
     char **e;
     long nl;
+#ifdef __RCC_WIN__
+    __rcc_win_environ();
+#endif
     if (!__rcc_environ) return (char *)0;
     nl = __sl(name);
     e = __rcc_environ;
