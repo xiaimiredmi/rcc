@@ -11,6 +11,10 @@ pub struct Diag {
     pub help: &'static str,
     pub suggestion: Option<String>,
     pub note: Option<String>,
+    /// Short text printed after the carets, the way rustc labels a span.
+    pub label: Option<&'static str>,
+    /// Concrete edit the reader can make, in imperative form.
+    pub fix: Option<String>,
 }
 
 /// Split "line 12: something bad" into its parts.
@@ -270,9 +274,14 @@ fn identifiers(src: &str) -> Vec<String> {
 
 /// rust-analyzer style "did you mean" for an unknown name.
 pub fn suggest_name(name: &str, src: &str) -> Option<String> {
+    // One or two character names match too many unrelated identifiers to be
+    // worth printing, and rustc stays quiet there as well.
+    if name.len() < 3 {
+        return None;
+    }
     let mut best: Option<(usize, String)> = None;
     for cand in identifiers(src) {
-        if cand == name {
+        if cand == name || cand.len() < 3 {
             continue;
         }
         let d = distance(name, &cand);
@@ -289,14 +298,32 @@ pub fn suggest_name(name: &str, src: &str) -> Option<String> {
 }
 
 pub fn build(raw: &str, src: &str) -> Diag {
-    let (line, msg) = split(raw);
+    let (mut line, msg) = split(raw);
     let (code, help) = code_of(&msg);
     let mut suggestion = None;
     let mut token: Option<String> = None;
+    // A missing header is reported without a location by the preprocessor, so
+    // look the directive up in the source to point at the line that asked for it.
+    if code == "E0502" {
+        if let Some(name) = include_name(&msg) {
+            if line == 0 {
+                for (i, t) in src.lines().enumerate() {
+                    if t.contains("include") && t.contains(&name) {
+                        line = i + 1;
+                        break;
+                    }
+                }
+            }
+            token = Some(name);
+        }
+    }
     if let Some(start) = msg.find('\'') {
         if let Some(endrel) = msg[start + 1..].find('\'') {
             let name = msg[start + 1..start + 1 + endrel].to_string();
             if code == "E0101" && !name.is_empty() {
+                suggestion = suggest_name(&name, src);
+            }
+            if code == "E0304" && !name.is_empty() {
                 suggestion = suggest_name(&name, src);
             }
             token = Some(name);
@@ -317,10 +344,27 @@ pub fn build(raw: &str, src: &str) -> Diag {
     if code == "E0101" {
         if let Some(name) = token.clone() {
             if let Some(hdr) = header_of(&name) {
-                note = Some(format!("'{}' is part of the C library; include <{}>", name, hdr));
+                if src.contains(&format!("#include <{}>", hdr))
+                    || src.contains(&format!("#include \"{}\"", hdr))
+                {
+                    note = Some(format!(
+                        "<{}> is already included, so its declaration did not reach this file; \
+                         check for a parse error above",
+                        hdr
+                    ));
+                } else if let Some(alias) = alt_spelling(&name) {
+                    note = Some(format!(
+                        "'{}' is the POSIX spelling; include <{}>, or call '{}' from <io.h> \
+                         when the program is built against the Microsoft C runtime",
+                        name, hdr, alias
+                    ));
+                } else {
+                    note = Some(format!("'{}' is part of the C library; include <{}>", name, hdr));
+                }
             }
         }
     }
+    let fix = fix_hint(code, &msg, token.as_deref(), line, &suggestion, src);
     Diag {
         code,
         line,
@@ -330,6 +374,204 @@ pub fn build(raw: &str, src: &str) -> Diag {
         help,
         suggestion,
         note,
+        label: label_of(code),
+        fix,
+    }
+}
+
+/// The short tag printed after the carets, mirroring rustc's span labels.
+fn label_of(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "E0101" => "not found in this scope",
+        "E0102" => "unresolved at link time",
+        "E0103" => "redeclared here",
+        "E0104" => "called without a prototype",
+        "E0201" => "expected ';' here",
+        "E0202" => "expected a closing bracket",
+        "E0203" => "expected '}'",
+        "E0204" => "unexpected token",
+        "E0206" => "no enclosing loop or switch",
+        "E0301" => "type mismatch",
+        "E0302" => "not a constant expression",
+        "E0303" => "unusable array size",
+        "E0304" => "no such field",
+        "E0305" => "void function returns a value",
+        "E0306" => "pointer width mismatch",
+        "E0400" => "not implemented for this target",
+        "E0501" => "unterminated literal",
+        "E0502" => "header not found",
+        "E0503" => "invalid token",
+        _ => return None,
+    })
+}
+
+/// The last line before `line` that holds something other than a blank line or
+/// a comment. Used when the parser only notices a problem on the token after
+/// the one that is actually wrong.
+fn prev_code_line(src: &str, line: usize) -> Option<usize> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut k = if line > 1 { line - 1 } else { 0 };
+    while k > 0 {
+        let t = lines[k - 1].trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            k -= 1;
+            continue;
+        }
+        return Some(k);
+    }
+    None
+}
+
+/// Line of the innermost `{` that has no matching `}` above `upto`.
+fn open_brace_line(src: &str, upto: usize) -> Option<usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut in_str: Option<char> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut prev = ' ';
+    for (i, line) in src.lines().enumerate() {
+        if i + 1 > upto {
+            break;
+        }
+        in_line_comment = false;
+        let chars: Vec<char> = line.chars().collect();
+        let mut j = 0usize;
+        while j < chars.len() {
+            let c = chars[j];
+            if in_line_comment {
+                break;
+            }
+            if in_block_comment {
+                if c == '*' && chars.get(j + 1) == Some(&'/') {
+                    in_block_comment = false;
+                    j += 1;
+                }
+                j += 1;
+                continue;
+            }
+            if let Some(q) = in_str {
+                if c == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if c == q {
+                    in_str = None;
+                }
+                j += 1;
+                continue;
+            }
+            if c == '/' && chars.get(j + 1) == Some(&'/') {
+                in_line_comment = true;
+                break;
+            }
+            if c == '/' && chars.get(j + 1) == Some(&'*') {
+                in_block_comment = true;
+                j += 2;
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                in_str = Some(c);
+                j += 1;
+                continue;
+            }
+            if c == '{' {
+                stack.push(i + 1);
+            } else if c == '}' {
+                stack.pop();
+            }
+            prev = c;
+            j += 1;
+        }
+    }
+    let _ = prev;
+    stack.pop()
+}
+
+/// One imperative sentence describing the edit that would silence the error,
+/// when the compiler has enough information to name it.
+fn fix_hint(
+    code: &str,
+    msg: &str,
+    token: Option<&str>,
+    line: usize,
+    suggestion: &Option<String>,
+    src: &str,
+) -> Option<String> {
+    match code {
+        "E0101" => {
+            if let (Some(bad), Some(good)) = (token, suggestion.as_deref()) {
+                return Some(format!("replace '{}' with '{}' on line {}", bad, good, line));
+            }
+            if let Some(name) = token {
+                if let Some(hdr) = header_of(name) {
+                    return Some(format!(
+                        "add #include <{}> above the first use of '{}'",
+                        hdr, name
+                    ));
+                }
+                let line_text = src.lines().nth(line.saturating_sub(1)).unwrap_or("");
+                let called = line_text.contains(&format!("{}(", name));
+                return Some(if called {
+                    format!(
+                        "declare '{}' above line {} with a prototype, or include the header \
+                         that declares it",
+                        name, line
+                    )
+                } else {
+                    format!(
+                        "declare '{}' before line {} as a variable, a parameter or a field",
+                        name, line
+                    )
+                });
+            }
+            None
+        }
+        "E0201" => prev_code_line(src, line)
+            .map(|k| format!("add ';' at the end of line {}", k)),
+        "E0202" => {
+            let expected = quoted_after(msg, "expected '").unwrap_or_default();
+            if expected.is_empty() {
+                Some(format!("balance the brackets opened before line {}", line))
+            } else {
+                Some(format!("insert the missing '{}' on line {}", expected, line))
+            }
+        }
+        "E0203" => open_brace_line(src, line)
+            .map(|k| format!("add '}}' to close the block opened on line {}", k))
+            .or_else(|| Some("add the missing '}' at the end of the file".to_string())),
+        "E0104" => token.map(|name| {
+            format!(
+                "declare '{}' above line {} (a prototype such as 'int {}(void);' \
+                 when it takes no arguments)",
+                name, line, name
+            )
+        }),
+        "E0502" => {
+            let name = include_name(msg).unwrap_or_default();
+            if name.is_empty() {
+                Some("pass -I<dir> so the preprocessor can find the header".to_string())
+            } else {
+                Some(format!(
+                    "pass -I<dir> for the directory that holds {}, or correct the file name",
+                    name
+                ))
+            }
+        }
+        "E0306" => Some(
+            "declare the variable with the exact type the prototype names, or cast at the call"
+                .to_string(),
+        ),
+        "E0301" => Some("add an explicit cast where the conversion is intended".to_string()),
+        "E0303" => Some("give the array a positive constant size".to_string()),
+        "E0304" => {
+            if suggestion.is_some() {
+                None
+            } else {
+                Some("check the field name against the definition of the struct".to_string())
+            }
+        }
+        "E0503" => Some("delete the stray character or fix the literal".to_string()),
+        _ => None,
     }
 }
 
@@ -358,6 +600,52 @@ fn header_of(name: &str) -> Option<&'static str> {
         "errno" => Some("errno.h"),
         _ => None,
     }
+}
+
+/// Microsoft spelling of a POSIX libc function, when the two names differ only
+/// by the leading underscore the CRT reserves for non-standard extensions.
+fn alt_spelling(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "unlink" => "_unlink",
+        "access" => "_access",
+        "open" => "_open",
+        "close" => "_close",
+        "read" => "_read",
+        "write" => "_write",
+        "lseek" => "_lseek",
+        "dup" => "_dup",
+        "dup2" => "_dup2",
+        "chmod" => "_chmod",
+        "chdir" => "_chdir",
+        "getcwd" => "_getcwd",
+        "mkdir" => "_mkdir",
+        "rmdir" => "_rmdir",
+        "isatty" => "_isatty",
+        "fileno" => "_fileno",
+        "fdopen" => "_fdopen",
+        _ => return None,
+    })
+}
+
+/// Header name carried by a "cannot find include file <name>" message.
+fn include_name(msg: &str) -> Option<String> {
+    if let Some(p) = msg.find('<') {
+        if let Some(e) = msg[p + 1..].find('>') {
+            let n = &msg[p + 1..p + 1 + e];
+            if !n.is_empty() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    if let Some(p) = msg.find('"') {
+        if let Some(e) = msg[p + 1..].find('"') {
+            let n = &msg[p + 1..p + 1 + e];
+            if !n.is_empty() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn quoted_after(msg: &str, needle: &str) -> Option<String> {
@@ -417,13 +705,12 @@ impl Diag {
     /// so the binary stays zero-dependency; the CJK purity check only counts
     /// CJK characters, these ASCII escapes are not counted.
     const RESET: &'static str = "\x1b[0m";
-    const RED: &'static str = "\x1b[31m";
-    const YELLOW: &'static str = "\x1b[33m";
-    const CYAN: &'static str = "\x1b[36m";
-    const GREEN: &'static str = "\x1b[32m";
-    const BOLD_CYAN: &'static str = "\x1b[1;36m";
+    const BOLD: &'static str = "\x1b[1m";
     const BOLD_RED: &'static str = "\x1b[1;31m";
     const BOLD_GREEN: &'static str = "\x1b[1;32m";
+    const BOLD_YELLOW: &'static str = "\x1b[1;33m";
+    const BOLD_BLUE: &'static str = "\x1b[1;34m";
+    const BOLD_CYAN: &'static str = "\x1b[1;36m";
 
     fn paint(color: bool, code: &str, text: &str) -> String {
         if color {
@@ -441,49 +728,65 @@ impl Diag {
         src.lines().nth(line - 1)
     }
 
+    /// Expand tabs so carets line up with the printed code, and keep the
+    /// display column of every source character.
+    fn snippet(line_text: &str) -> (String, Vec<usize>) {
+        let mut disp = String::new();
+        let mut widths: Vec<usize> = Vec::new();
+        let mut col = 0usize;
+        for c in line_text.chars() {
+            widths.push(col);
+            if c == '\t' {
+                disp.push_str("    ");
+                col += 4;
+            } else {
+                disp.push(c);
+                col += 1;
+            }
+        }
+        widths.push(col);
+        (disp, widths)
+    }
+
     /// Paint the reported span inside the source line so the token that caused
     /// the diagnostic stands out from the rest of the text.
-    fn highlight_line(line_text: &str, col: usize, span: usize, color: bool) -> String {
-        if !color || col == 0 {
-            return line_text.to_string();
+    fn highlight_span(disp: &str, start: usize, end: usize, color: bool) -> String {
+        if !color {
+            return disp.to_string();
         }
-        let chars: Vec<char> = line_text.chars().collect();
-        let start = col - 1;
-        if start >= chars.len() {
-            return line_text.to_string();
-        }
-        let end = std::cmp::min(start + std::cmp::max(span, 1), chars.len());
+        let chars: Vec<char> = disp.chars().collect();
+        let start = std::cmp::min(start, chars.len());
+        let end = std::cmp::min(std::cmp::max(end, start), chars.len());
         let head: String = chars[..start].iter().collect();
         let mid: String = chars[start..end].iter().collect();
         let tail: String = chars[end..].iter().collect();
-        format!(
-            "{}{}{}{}{}",
-            head,
-            Self::BOLD_RED,
-            mid,
-            Self::RESET,
-            tail
-        )
+        format!("{}{}{}{}{}", head, Self::BOLD_RED, mid, Self::RESET, tail)
     }
 
-    /// Human readable form, one diagnostic per error. When `color` is false
-    /// the output contains no ANSI escape sequences at all.
+    /// Human readable form, one diagnostic per error. When `color` is false the
+    /// output contains no ANSI escape sequences at all.
     ///
-    /// Shape, with the offending token underlined and painted in the source
-    /// line itself:
+    /// The shape follows rustc: the level and the code first, an arrow with
+    /// file:line:column, the source line behind a numbered gutter, carets under
+    /// the offending token with a short label, then the notes and the edit that
+    /// would fix it.
     ///
     /// ```text
-    /// main.c:45:12: error[E0101]: undefined identifier 'unlink'
+    /// error[E0101]: undefined identifier 'unlink'
+    ///  --> main.c:45:12
     ///    |
     /// 45 |         if(unlink(SAVE_FILE) == 0)
-    ///    |            ^^^^^^
+    ///    |            ^^^^^^ not found in this scope
     ///    |
     ///    = help: did you mean '_unlink'?
+    ///    = help: replace 'unlink' with '_unlink' on line 45
+    ///    = note: 'unlink' is part of the C library; include <unistd.h>
     /// ```
     pub fn render(&self, file: &str, src: &str, color: bool) -> String {
         let mut s = String::new();
-        let (level, level_color) = if self.msg.starts_with("warning") {
-            ("warning", Self::YELLOW)
+        let warning = self.msg.starts_with("warning");
+        let (level, level_color) = if warning {
+            ("warning", Self::BOLD_YELLOW)
         } else {
             ("error", Self::BOLD_RED)
         };
@@ -495,78 +798,102 @@ impl Diag {
             body = rest.trim().to_string();
         }
 
-        let mut head = String::new();
+        s.push_str(&Self::paint(color, level_color, level));
+        s.push_str(&Self::paint(color, level_color, &format!("[{}]", self.code)));
+        s.push_str(": ");
+        s.push_str(&Self::paint(color, Self::BOLD, &body));
+        s.push('\n');
+
+        let width = if self.line > 0 {
+            self.line.to_string().len()
+        } else {
+            1
+        };
+        let bar = Self::paint(color, Self::BOLD_BLUE, "|");
+        let blank = " ".repeat(width + 1);
+
         if self.line > 0 {
             let loc = if self.col > 0 {
-                format!("{}:{}:{}: ", file, self.line, self.col)
+                format!("{}:{}:{}", file, self.line, self.col)
             } else {
-                format!("{}:{}: ", file, self.line)
+                format!("{}:{}", file, self.line)
             };
-            head.push_str(&Self::paint(color, Self::BOLD_CYAN, &loc));
+            s.push_str(&format!(
+                "{}{} {}\n",
+                " ".repeat(width),
+                Self::paint(color, Self::BOLD_BLUE, "-->"),
+                Self::paint(color, Self::BOLD, &loc)
+            ));
         }
-        head.push_str(&Self::paint(color, level_color, level));
-        head.push_str(&format!(
-            "{}: {}\n",
-            Self::paint(color, level_color, &format!("[{}]", self.code)),
-            body
-        ));
-        s.push_str(&head);
 
         if let Some(line_text) = Self::source_line(src, self.line) {
-            let width = self.line.to_string().len();
-            let pad = " ".repeat(width);
-            let bar = Self::paint(color, Self::CYAN, "|");
-            s.push_str(&format!("{} {}\n", pad, bar));
+            let (disp, widths) = Self::snippet(line_text);
+            let nchars = widths.len() - 1;
+            let start_char = if self.col > 0 {
+                std::cmp::min(self.col - 1, nchars)
+            } else {
+                0
+            };
+            let end_char = std::cmp::min(start_char + std::cmp::max(self.span, 1), nchars);
+            let dstart = widths[start_char];
+            let dend = if end_char > start_char {
+                widths[end_char]
+            } else {
+                dstart + 1
+            };
+            let marked = Self::highlight_span(&disp, dstart, dend, color);
+            s.push_str(&format!("{} {}\n", blank, bar));
             s.push_str(&format!(
                 "{} {} {}\n",
                 Self::paint(
                     color,
-                    Self::BOLD_CYAN,
+                    Self::BOLD_BLUE,
                     &format!("{:>width$}", self.line, width = width)
                 ),
                 bar,
-                Self::highlight_line(line_text, self.col, self.span, color)
+                marked
             ));
-            let spaces = " ".repeat(self.col.saturating_sub(1));
-            let carets = "^".repeat(std::cmp::max(self.span, 1));
+            let carets = "^".repeat(std::cmp::max(dend - dstart, 1));
+            let mut tail = Self::paint(color, Self::BOLD_RED, &carets);
+            if let Some(label) = self.label {
+                tail.push(' ');
+                tail.push_str(&Self::paint(color, Self::BOLD_RED, label));
+            }
             s.push_str(&format!(
                 "{} {} {}{}\n",
-                pad,
+                blank,
                 bar,
-                spaces,
-                Self::paint(color, Self::BOLD_RED, &carets)
+                " ".repeat(dstart),
+                tail
             ));
-            if self.suggestion.is_some() || !self.help.is_empty() {
-                s.push_str(&format!("{} {}\n", pad, bar));
-            }
         }
 
+        let mut any = false;
+        let show_help = !self.help.is_empty() && self.fix.is_none() && self.suggestion.is_none();
+        if self.suggestion.is_some() || self.fix.is_some() || self.note.is_some() || show_help {
+            any = true;
+        }
+        if any {
+            s.push_str(&format!("{} {}\n", blank, bar));
+        }
+        let tag_help = Self::paint(color, Self::BOLD_CYAN, "help");
+        let tag_note = Self::paint(color, Self::BOLD_CYAN, "note");
         if let Some(sug) = &self.suggestion {
-            let tag = Self::paint(color, Self::BOLD_CYAN, "help");
             s.push_str(&format!(
                 "{} = {}: did you mean '{}'?\n",
-                " ".repeat(self.line.to_string().len().max(1) + 1),
-                tag,
+                blank,
+                tag_help,
                 Self::paint(color, Self::BOLD_GREEN, sug)
             ));
         }
-        if !self.help.is_empty() {
-            let tag = Self::paint(color, Self::BOLD_CYAN, "help");
-            s.push_str(&format!(
-                "{} = {}: {}\n",
-                " ".repeat(self.line.to_string().len().max(1) + 1),
-                tag,
-                self.help
-            ));
+        if let Some(fix) = &self.fix {
+            s.push_str(&format!("{} = {}: {}\n", blank, tag_help, fix));
         }
         if let Some(note) = &self.note {
-            let tag = Self::paint(color, Self::BOLD_CYAN, "note");
-            s.push_str(&format!(
-                "{} = {}: {}\n",
-                " ".repeat(self.line.to_string().len().max(1) + 1),
-                tag,
-                note
-            ));
+            s.push_str(&format!("{} = {}: {}\n", blank, tag_note, note));
+        }
+        if show_help {
+            s.push_str(&format!("{} = {}: {}\n", blank, tag_help, self.help));
         }
         s
     }

@@ -215,7 +215,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.17";
+const VERSION: &str = "1.4.18";
 const BUILD_ID: &str = "2026-12-30";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -600,10 +600,25 @@ fn setup_console() {
     extern "system" {
         fn SetConsoleOutputCP(cp: u32) -> i32;
         fn SetConsoleCP(cp: u32) -> i32;
+        fn GetStdHandle(which: u32) -> isize;
+        fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: isize, mode: u32) -> i32;
     }
+    // Turn on virtual terminal processing for the standard streams, so the ANSI
+    // escapes of a colored diagnostic are interpreted instead of printed. Older
+    // conhost windows ignore the call, which leaves the plain render intact only
+    // when the color policy says plain, so this only ever helps.
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
     unsafe {
         SetConsoleOutputCP(65001);
         SetConsoleCP(65001);
+        for which in [-11i32, -12i32] {
+            let h = GetStdHandle(which as u32);
+            let mut mode: u32 = 0;
+            if GetConsoleMode(h, &mut mode) != 0 {
+                SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
     }
 }
 

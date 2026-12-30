@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.17
+ rcc 1.4.18
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.17-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.18-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.17
+rcc --where                             # /usr/lib/rcc/1.4.18
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.17/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.17/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.17/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.17\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.17\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.18/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.18/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.18/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.18\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.18\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -325,6 +325,29 @@ EOF)` terminates on every target instead of spinning forever. The bundled
 `FOPEN_MAX`, `FILENAME_MAX`, `L_tmpnam`, `TMP_MAX`, `_IOFBF` and the
 rest), with the glibc values so Linux output matches gcc. The regression suite
 runs 117 cases, all passing.
+1.4.18 rewrites the diagnostic renderer so a failure reads like a rustc
+failure and, wherever the compiler knows enough, says what to change. The level
+and the code come first, an arrow carries `file:line:column`, the source line
+sits behind a numbered gutter, and the carets under the offending token carry a
+short label (`not found in this scope`, `expected ';' here`, `header not
+found`). Below that come `= help:` and `= note:` lines; when a repair is
+mechanical the help line spells it out: `replace 'countr' with 'counter' on
+line 6`, `add ';' at the end of line 6`, `add '}' to close the block opened on
+line 3`, `add #include <unistd.h> above the first use of 'unlink'`, `pass
+-I<dir> for the directory that holds graphics.h`. Unknown names keep the
+did-you-mean search, now limited to names of three characters or more so that a
+one-letter field typo does not produce a random suggestion. A missing header
+used to arrive without a location from the preprocessor; the renderer finds the
+`#include` line itself, so `#include <graphics.h>` is underlined where it was
+written. The palette follows rustc and is wider: bold red for the level, the
+span and the carets, bold blue for the arrow, the line number and the gutter,
+bold cyan for the `help` and `note` tags, bold green for a suggested name, bold
+yellow for warnings. On Windows the console is switched into virtual terminal
+mode before the first escape is written, so CMD and Windows Terminal render the
+colours instead of printing the escape bytes. `--color=never`, `NO_COLOR` and a
+redirected stderr still produce plain text with no escapes, and the regression
+suite checks both policies.
+
 ## Kernel compatibility (3.x)
 
 This section records how rcc behaves against real Linux 3.x kernel sources and
@@ -655,26 +678,35 @@ than pretending the include is missing.
 | E0502 | include file not found | |
 
 ```
-rcc bad.c                 # file:line:column: error[E0101]: undefined identifier 'unlink2'
+rcc bad.c                 # error[E0101]: undefined identifier 'unlink'
+                          #  --> bad.c:4:5
                           #   |
-                          # 4 |     unlink2("x");
-                          #   |     ^^^^^^^
-                          #   = note: 'unlink' is part of the C library; include <unistd.h>
+                          # 4 |     unlink("x");
+                          #   |     ^^^^^^ not found in this scope
+                          #   |
+                          #   = help: add #include <unistd.h> above the first use of 'unlink'
+                          #   = note: 'unlink' is the POSIX spelling; include <unistd.h>, ...
 rcc --fix bad.c           # applies the fix, then reports what is left
 rcc --fix-json bad.c      # the same edits as JSON, for editors
 rcc --explain E0101       # the long form of one code
 ```
 
 Every diagnostic carries `file:line:column`, repeats the source line under a
-gutter and underlines the exact token that failed (not merely the first
-non-space column), so the failing identifier, operator or literal is visible at
-a glance. `--fix-json` publishes the same `column`. With `--color=always` (or a
-terminal, unless `NO_COLOR` is set) the location and gutter are bold cyan, the
-level and the caret bold red, the offending token inside the source line bold
-red, and a suggested name bold green. Punctuation diagnostics point at the token
-the parser actually found (`expected ';' but found 'printf'` underlines
-`printf`), and an unknown identifier that names a standard C function says which
-header declares it.
+numbered gutter and underlines the exact token that failed (not merely the
+first non-space column), with a label that names the problem. Tabs are expanded
+before the carets are aligned, so the underline stays under the token in
+tab-indented code. When the compiler can name the edit, a `= help:` line says
+what to do in one sentence: the name to substitute, the line that is missing
+its semicolon, the line whose block is never closed, the header to include, or
+the `-I` directory to pass. Punctuation diagnostics underline the token the
+parser actually found (`expected ';' but found 'printf'` underlines `printf`)
+and point the fix at the statement that needs the semicolon.
+
+Colours follow rustc and are enabled when stderr is a terminal (or with
+`--color=always`); `--color=never`, `NO_COLOR` and redirected output stay
+plain. Bold red marks the level, the underlined token and the carets; bold blue
+marks the arrow, the line number and the gutter; bold cyan marks the `help` and
+`note` tags; bold green marks a suggested name; warnings use bold yellow.
 
 ## Limits
 
