@@ -5,7 +5,7 @@ type checking, code generation, assembly and linking are all built in, so there
 is no `cc`, no `as`, no `ld` and no libc development package involved.
 
 ```
- rcc 1.4.18
+ rcc 1.4.19
    source.c ---> lexer ---> preprocessor ---> parser/typer
             ---> codegen (x86-64 | i386 | AArch64 | armv7 | Win64 PE | Win32 PE32)
             ---> built-in assembler ---> built-in linker ---> a.out / a.exe
@@ -16,9 +16,9 @@ is no `cc`, no `as`, no `ld` and no libc development package involved.
 Debian, Ubuntu, Kylin, Deepin, Raspberry Pi OS:
 
 ```
-sudo dpkg -i rcc_1.4.18-1_amd64.deb      # or _arm64 / _i386 / _armhf
+sudo dpkg -i rcc_1.4.19-1_amd64.deb      # or _arm64 / _i386 / _armhf
 rcc --version
-rcc --where                             # /usr/lib/rcc/1.4.18
+rcc --where                             # /usr/lib/rcc/1.4.19
 ```
 
 The package installs into a versioned library directory instead of dumping
@@ -26,11 +26,11 @@ files into `~/` or `/opt`:
 
 | Platform | Binary | Headers | Entry point |
 |---|---|---|---|
-| Debian/Ubuntu | `/usr/lib/rcc/1.4.18/rcc` | same directory | `/usr/bin/rcc` symlink |
-| Linux, no root | `~/.local/lib/rcc/1.4.18/rcc` | same directory | `~/.local/bin/rcc` |
-| Termux | `$PREFIX/lib/rcc/1.4.18/rcc` | same directory | `$PREFIX/bin/rcc` |
-| Windows | `C:\ProgramData\rcc\1.4.18\rcc.exe` | same directory | that folder on PATH |
-| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.18\rcc.exe` | same directory | that folder on PATH |
+| Debian/Ubuntu | `/usr/lib/rcc/1.4.19/rcc` | same directory | `/usr/bin/rcc` symlink |
+| Linux, no root | `~/.local/lib/rcc/1.4.19/rcc` | same directory | `~/.local/bin/rcc` |
+| Termux | `$PREFIX/lib/rcc/1.4.19/rcc` | same directory | `$PREFIX/bin/rcc` |
+| Windows | `C:\ProgramData\rcc\1.4.19\rcc.exe` | same directory | that folder on PATH |
+| Windows, no admin | `%LOCALAPPDATA%\rcc\1.4.19\rcc.exe` | same directory | that folder on PATH |
 
 The versioned directory means an upgrade never overwrites a working install,
 and the location is one a user does not normally browse, so an accidental
@@ -325,7 +325,7 @@ EOF)` terminates on every target instead of spinning forever. The bundled
 `FOPEN_MAX`, `FILENAME_MAX`, `L_tmpnam`, `TMP_MAX`, `_IOFBF` and the
 rest), with the glibc values so Linux output matches gcc. The regression suite
 runs 117 cases, all passing.
-1.4.18 rewrites the diagnostic renderer so a failure reads like a rustc
+1.4.19 rewrites the diagnostic renderer so a failure reads like a rustc
 failure and, wherever the compiler knows enough, says what to change. The level
 and the code come first, an arrow carries `file:line:column`, the source line
 sits behind a numbered gutter, and the carets under the offending token carry a
@@ -347,6 +347,15 @@ mode before the first escape is written, so CMD and Windows Terminal render the
 colours instead of printing the escape bytes. `--color=never`, `NO_COLOR` and a
 redirected stderr still produce plain text with no escapes, and the regression
 suite checks both policies.
+1.4.19 also fixes `fpos_t`. The bundled `<stdio.h>` declared it as `long`, which
+is four bytes while the Windows x64 C runtime writes an eight-byte position
+through the pointer, so any `fgetpos` call smashed four bytes of the caller's
+stack and the program died right after. `fpos_t` now matches the host runtime on
+every target: a 64-bit integer on Windows x64, an offset-plus-multibyte-state
+struct under glibc and musl, `long` on 32-bit Windows. `setvbuf`, `setbuf`,
+`tmpnam`, `fread`, `fscanf`, the `v` family and `freopen` were exercised at the
+same time with a 13-section stdio test program on both Windows and Linux; all
+sections now run to the end with identical numbers on both sides.
 
 ## Kernel compatibility (3.x)
 

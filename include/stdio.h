@@ -58,7 +58,17 @@ int remove(char *path);
 int rename(char *a, char *b);
 void perror(char *s);
 
+/* fpos_t must match the host C runtime exactly: the runtime writes through
+   the pointer, so a size mismatch silently smashes the caller's stack.
+   Windows x64 (ucrt) uses a 64-bit integer; glibc and musl use a struct that
+   holds an offset plus a multibyte state. */
+#if defined(_WIN64)
+typedef long long fpos_t;
+#elif defined(__LP64__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__i386__)
+typedef struct { long __pos; char __state[8]; } fpos_t;
+#else
 typedef long fpos_t;
+#endif
 
 #define EOF (-1)
 #define BUFSIZ 8192
