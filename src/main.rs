@@ -154,7 +154,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     pp.define("__STDC_VERSION__", &std_ver.to_string());
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
     pp.define("__rcc__", "1");
-    pp.define("__rcc_version__", "10426");
+    pp.define("__rcc_version__", "10425");
     if abi == Abi::Win64 {
         // The bundled headers need to know that unnamed arguments walk the
         // shadow slots in eight-byte steps.
@@ -231,7 +231,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.26";
+const VERSION: &str = "1.4.25";
 const BUILD_ID: &str = "2026-12-31";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -292,7 +292,8 @@ fn usage() {
          --where            print the installed root directory\n  \
          -dumpversion       print the bare version number\n\n         \
          xyz options:\n  \
-         -xyz               compile input as XYZ regardless of its suffix\n  \
+         -xyz               compile input as XYZ regardless of its suffix;\n  \
+         \x20                  with an output ending in .xyz or .c it converts instead\n  \
          -xyz2c             rewrite XYZ source into C source\n  \
          -c2xyz             rewrite C source into XYZ source (refuses what XYZ\n  \
          \x20                  cannot express, such as struct, typedef or ->)\n  \
@@ -1037,8 +1038,32 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     // Source-to-source conversion between XYZ and C.
+    if o.conv == Conv::None && o.xyz {
+        // `-xyz` with a source output name rewrites instead of compiling:
+        //   rcc -xyz prog.c  -o prog.xyz   C   -> XYZ
+        //   rcc -xyz prog.xyz -o prog.c    XYZ -> C
+        if let Some(out) = &o.output {
+            let low = out.to_ascii_lowercase();
+            if low.ends_with(".xyz") {
+                o.conv = Conv::CToXyz;
+            } else if low.ends_with(".c") {
+                o.conv = Conv::XyzToC;
+            }
+        }
+    }
     if o.conv != Conv::None {
         return run_convert(&o, o.conv == Conv::XyzToC);
+    }
+
+    // An XYZ unit is lowered as a whole, so several of them at once would
+    // quietly lose all but one: refuse instead.
+    let xyz_units = o
+        .inputs
+        .iter()
+        .filter(|p| o.xyz || p.to_ascii_lowercase().ends_with(".xyz"))
+        .count();
+    if xyz_units > 1 {
+        return Err("XYZ builds take one source file at a time".to_string());
     }
 
     // XYZ builds default to the size-oriented optimiser level; an explicit -O

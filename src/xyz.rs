@@ -17,9 +17,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// XYZ -> C source conversion (for `-xyz2c`).
+/// Lower one XYZ unit to C for the compiler, with diagnostics pointing back at
+/// the .xyz file.
+pub fn front_end(src: &str, file: &str) -> Result<String, String> {
+    lower(src, file, true)
+}
+
+/// XYZ -> C source conversion (for `-xyz2c`): plain C a human can read.
 pub fn to_c(src: &str, file: &str) -> Result<String, String> {
-    front_end(src, file)
+    lower(src, file, false)
 }
 
 /// Guess untyped parameter kinds from the argument shapes at call sites.
@@ -96,6 +102,10 @@ struct Tr {
     fallback_returns: Vec<usize>,
     /// "fn name" -> per-parameter kind guessed from call sites.
     param_hints: HashMap<String, Vec<String>>,
+    /// "fn name" -> argument kinds seen at call sites inside this unit.
+    call_kinds: HashMap<String, Vec<String>>,
+    /// Problems that only show up once types are known.
+    errors: Vec<String>,
 }
 
 struct FnState {
@@ -107,22 +117,71 @@ struct FnState {
 }
 
 /// Lower one XYZ unit to C-shaped source, held in memory.
-pub fn front_end(src: &str, file: &str) -> Result<String, String> {
+fn lower(src: &str, file: &str, annotate: bool) -> Result<String, String> {
+    // An editor may put a byte order mark in front of the first line.
+    let src = src.trim_start_matches('\u{feff}');
     let lines: Vec<String> = src.lines().map(|s| s.to_string()).collect();
     let param_hints = scan_param_hints(&lines);
-    let mut t = Tr {
-        out: String::new(),
-        types: HashMap::new(),
-        need: HashSet::new(),
-        depth: 0,
-        funcs: Vec::new(),
-        loop_id: 0,
-        lines,
-        fallback_returns: Vec::new(),
-        param_hints,
+    let mut hints = param_hints;
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut attempt = 0;
+    // A function's parameter kinds come from the values passed at the call
+    // sites, so the unit is lowered again once the call sites have been seen.
+    let t = loop {
+        attempt += 1;
+        let mut t = Tr {
+            out: String::new(),
+            types: HashMap::new(),
+            need: HashSet::new(),
+            depth: 0,
+            funcs: Vec::new(),
+            loop_id: 0,
+            lines: lines.clone(),
+            fallback_returns: Vec::new(),
+            param_hints: hints.clone(),
+            call_kinds: HashMap::new(),
+            errors: Vec::new(),
+        };
+        t.run(file)?;
+        let mut changed = false;
+        let seen = t.call_kinds.clone();
+        for (name, kinds) in seen {
+            let entry = hints
+                .entry(format!("fn {}", name))
+                .or_insert_with(|| vec![String::new(); kinds.len()]);
+            if entry.len() < kinds.len() {
+                entry.resize(kinds.len(), String::new());
+            }
+            for i in 0..kinds.len() {
+                if entry[i].is_empty() && !kinds[i].is_empty() {
+                    entry[i] = kinds[i].clone();
+                    changed = true;
+                } else if !entry[i].is_empty() && !kinds[i].is_empty() && entry[i] != kinds[i] {
+                    let msg = format!(
+                        "fn {}: parameter '{}' is passed {} and {} at different calls",
+                        name,
+                        i + 1,
+                        entry[i],
+                        kinds[i]
+                    );
+                    if !conflicts.contains(&msg) {
+                        conflicts.push(msg);
+                    }
+                }
+            }
+        }
+        if !changed || attempt >= 3 {
+            break t;
+        }
     };
-    t.run(file)?;
+    if let Some(msg) = conflicts.first() {
+        return Err(msg.clone());
+    }
+    if let Some(msg) = t.errors.first() {
+        return Err(msg.clone());
+    }
     let mut program = t.out;
+    let mut prefix = String::from("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
     if !t.need.is_empty() {
         let mut helpers = String::new();
         if t.need.contains("input") {
@@ -217,10 +276,15 @@ pub fn front_end(src: &str, file: &str) -> Result<String, String> {
                  }\n",
             );
         }
-        program = format!("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n{}{}", helpers, program);
-    } else {
-        program = format!("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n{}", program);
+        prefix.push_str(&helpers);
     }
+    if annotate {
+        // Headers and helpers sit above the user's code, and the lowered unit
+        // keeps one line per source line, so a diagnostic can point straight
+        // back at the .xyz file the user is editing.
+        prefix.push_str(&format!("#line 1 \"{}\"\n", file.replace('\\', "/")));
+    }
+    program = format!("{}{}", prefix, program);
     let folded = fold_constants(&program);
     let trimmed = drop_dead_locals(&folded);
     let pruned = eliminate_dead_functions(&trimmed);
@@ -274,13 +338,19 @@ impl Tr {
             }
             self.out.push_str(&format!("{}{}\n", indent, l));
         }
-        // Close any function left open by a truncated file.
-        while let Some(f) = self.funcs.pop() {
-            if f.is_main && !f.has_return {
-                self.out.push_str("    return 0;\n");
-            }
-            self.out.push_str("}\n");
-            self.depth = f.open_depth;
+        // A brace that is still open at the end of the file is a mistake in the
+        // source, not something to paper over.
+        if self.depth != 0 {
+            return Err(format!(
+                "{}:{}: {} block(s) are still open, a '}}' is missing",
+                file,
+                self.lines.len(),
+                self.depth
+            ));
+        }
+        if !self.funcs.is_empty() {
+            let f = self.funcs.last().unwrap();
+            return Err(format!("{}: fn {} has no closing '}}'", file, f.name));
         }
         Ok(())
     }
@@ -376,6 +446,9 @@ impl Tr {
 
         // closing brace
         if t == "}" {
+            if self.depth == 0 {
+                return None;
+            }
             let closes_fn = match self.funcs.last() {
                 Some(f) => self.depth - 1 <= f.open_depth,
                 None => false,
@@ -616,7 +689,12 @@ impl Tr {
                             k += 2;
                             continue;
                         }
-                        fmt.push(cs[k]);
+                        if cs[k] == '%' {
+                            // A literal percent must survive printf.
+                            fmt.push_str("%%");
+                        } else {
+                            fmt.push(cs[k]);
+                        }
                         k += 1;
                     }
                     // Placeholders beyond the supplied arguments print nothing.
@@ -629,7 +707,7 @@ impl Tr {
                         out_args.push(self.expr(a));
                     }
                 } else {
-                    fmt.push_str(&lit);
+                    fmt.push_str(&lit.replace('%', "%%"));
                     for a in rest {
                         let a = a.trim();
                         if a.is_empty() {
@@ -712,12 +790,112 @@ impl Tr {
                 break;
             }
         }
+        s = self.fix_str_compare(&s);
+        self.check_str_plus(&s);
         s = self.rewrite_calls(&s);
         s
     }
 
+    /// XYZ compares strings by value. Comparing two pointers would read as a
+    /// correct program and return the wrong answer, so `a == b` on two strings
+    /// is emitted as a comparison of their contents.
+    fn fix_str_compare(&self, e: &str) -> String {
+        let mut out = String::new();
+        for (piece, sep) in top_pieces(e) {
+            out.push_str(&self.fix_one_compare(&piece));
+            out.push_str(&sep);
+        }
+        out
+    }
+
+    fn fix_one_compare(&self, p: &str) -> String {
+        let t = p.trim();
+        if t.is_empty() {
+            return p.to_string();
+        }
+        if t.starts_with('(') && match_paren(t, 0) == Some(t.len() - 1) {
+            return format!("({})", self.fix_one_compare(&t[1..t.len() - 1]));
+        }
+        let cs: Vec<char> = t.chars().collect();
+        let mut in_str = false;
+        let mut esc = false;
+        let mut depth = 0i32;
+        let mut found: Option<(usize, &'static str)> = None;
+        let mut i = 0usize;
+        while i + 1 < cs.len() {
+            let c = cs[i];
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if c == '(' || c == '[' {
+                depth += 1;
+            } else if c == ')' || c == ']' {
+                depth -= 1;
+            }
+            if depth == 0 && (c == '=' || c == '!') && cs[i + 1] == '=' {
+                let prev = if i > 0 { Some(cs[i - 1]) } else { None };
+                if matches!(prev, Some('<') | Some('>') | Some('=') | Some('!')) {
+                    i += 1;
+                    continue;
+                }
+                if found.is_some() {
+                    return p.to_string();
+                }
+                found = Some((i, if c == '=' { "==" } else { "!=" }));
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        let Some((pos, op)) = found else {
+            return p.to_string();
+        };
+        let lhs: String = cs[..pos].iter().collect();
+        let rhs: String = cs[pos + 2..].iter().collect();
+        if infer_kind(&lhs, &self.types) != "str" || infer_kind(&rhs, &self.types) != "str" {
+            return p.to_string();
+        }
+        let tail = if op == "==" { "== 0" } else { "!= 0" };
+        format!("strcmp({}, {}) {}", lhs.trim(), rhs.trim(), tail)
+    }
+
+    /// `"a" + b` has no meaning in C, so it is refused instead of producing a
+    /// pointer that points somewhere random.
+    fn check_str_plus(&mut self, e: &str) {
+        for (piece, _) in top_pieces(e) {
+            let parts = split_top_char(&piece, '+');
+            if parts.len() < 2 {
+                continue;
+            }
+            for w in parts.windows(2) {
+                let a = infer_kind(&w[0], &self.types);
+                let b = infer_kind(&w[1], &self.types);
+                if a == "str" || b == "str" {
+                    let msg = "`+` cannot join strings in XYZ; use concat(a, b)".to_string();
+                    if !self.errors.contains(&msg) {
+                        self.errors.push(msg);
+                    }
+                }
+            }
+        }
+    }
+
     /// Builtins that are plain function calls in the generated C.
     fn rewrite_calls(&mut self, code: &str) -> String {
+        self.record_calls(code);
         let mut used: HashSet<&'static str> = HashSet::new();
         let s = map_code(code, |seg| {
             let mut s = seg.to_string();
@@ -757,6 +935,50 @@ impl Tr {
             self.need.insert(n.to_string());
         }
         s
+    }
+
+    /// Remember the argument kinds passed to user functions, so untyped
+    /// parameters can be given the type the call sites actually use.
+    fn record_calls(&mut self, code: &str) {
+        let mut scan = 0usize;
+        while let Some(rel) = code[scan..].find('(') {
+            let pos = scan + rel;
+            let head = code[..pos].trim_end();
+            let start = head
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let name = head[start..].trim();
+            let is_user = !name.is_empty()
+                && self.types.contains_key(&format!("fn {}", name))
+                && !matches!(name, "len");
+            if !is_user {
+                scan = pos + 1;
+                continue;
+            }
+            let Some(close) = match_paren(code, pos) else {
+                scan = pos + 1;
+                continue;
+            };
+            let kinds: Vec<String> = split_top(&code[pos + 1..close])
+                .iter()
+                .map(|a| infer_kind(a, &self.types).to_string())
+                .collect();
+            let entry = self
+                .call_kinds
+                .entry(name.to_string())
+                .or_insert_with(Vec::new);
+            if entry.is_empty() {
+                *entry = kinds;
+            } else {
+                for i in 0..kinds.len().min(entry.len()) {
+                    if entry[i] == "int" && kinds[i] != "int" {
+                        entry[i] = kinds[i].clone();
+                    }
+                }
+            }
+            scan = close + 1;
+        }
     }
 }
 
@@ -992,6 +1214,10 @@ pub fn from_c(src: &str, file: &str) -> Result<String, String> {
         let indent = &line[..line.len() - t.len()];
         if t.is_empty() {
             out.push('\n');
+            continue;
+        }
+        if t.starts_with("#include") {
+            // XYZ brings its own headers, so includes have nothing to do.
             continue;
         }
         if t.starts_with('#') || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
@@ -1239,12 +1465,27 @@ fn c_cond_to_xyz(t: &str) -> Option<String> {
 // shared helpers
 // ---------------------------------------------------------------------------
 
+/// Byte offset of the `)` that closes the `(` at byte offset `open`.
 fn match_paren(s: &str, open: usize) -> Option<usize> {
-    let cs: Vec<char> = s.chars().collect();
     let mut depth = 0i32;
-    let mut i = open;
-    while i < cs.len() {
-        match cs[i] {
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if i < open {
+            continue;
+        }
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -1254,7 +1495,6 @@ fn match_paren(s: &str, open: usize) -> Option<usize> {
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }
@@ -1305,6 +1545,114 @@ fn split_top(s: &str) -> Vec<String> {
     if !cur.trim().is_empty() || !out.is_empty() {
         out.push(cur);
     }
+    out
+}
+
+/// Split on top-level `&&` / `||`, keeping the operator that followed each piece.
+fn top_pieces(e: &str) -> Vec<(String, String)> {
+    let cs: Vec<char> = e.chars().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if in_str {
+            cur.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            '&' if depth == 0 && i + 1 < cs.len() && cs[i + 1] == '&' => {
+                out.push((cur.clone(), "&&".to_string()));
+                cur.clear();
+                i += 2;
+                continue;
+            }
+            '|' if depth == 0 && i + 1 < cs.len() && cs[i + 1] == '|' => {
+                out.push((cur.clone(), "||".to_string()));
+                cur.clear();
+                i += 2;
+                continue;
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    out.push((cur, String::new()));
+    out
+}
+
+/// Split on a single-character operator at the top level.
+fn split_top_char(s: &str, sep: char) -> Vec<String> {
+    let cs: Vec<char> = s.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut esc = false;
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if in_str {
+            cur.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            _ if c == sep && depth == 0 && cs.get(i + 1) != Some(&sep) => {
+                out.push(cur.clone());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+    out.push(cur);
     out
 }
 

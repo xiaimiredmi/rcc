@@ -1,0 +1,83 @@
+// stress.xyz - exercise every loop and operator the dialect should support.
+
+fn classify(n) {
+    if n < 0 {
+        return "neg"
+    } else if n == 0 {
+        return "zero"
+    } else {
+        return "pos"
+    }
+}
+
+fn sum_to(n, stop_early) {
+    let total = 0
+    for i in 1..=n {
+        if i == stop_early {
+            break
+        }
+        total += i
+    }
+    return total
+}
+
+fn main() {
+    // nested loops with continue
+    let count = 0
+    for i in 0..3 {
+        for j in 0..3 {
+            if j == 1 {
+                continue
+            }
+            count += 1
+        }
+    }
+    println("count = {}", count)
+
+    // compound assignment and modulo
+    let x = 10
+    x -= 3
+    x *= 2
+    x /= 7
+    x %= 4
+    println("x = {}", x)
+
+    // while with continue, loop with early break
+    let k = 0
+    while k < 5 {
+        k += 1
+        if k == 3 {
+            continue
+        }
+    }
+    println("k = {}", k)
+
+    let w = 0
+    loop {
+        w += 2
+        if w > 6 {
+            break
+        }
+    }
+    println("w = {}", w)
+
+    // comparisons, logic, unary not
+    let a = 4
+    let b = 9
+    let ok = a < b && b > 0
+    let not_ok = !ok
+    println("ok = {}, not = {}", ok, not_ok)
+
+    // functions with branches and early return
+    println("{} {} {}", classify(-5), classify(0), classify(7))
+    println("sum = {}", sum_to(10, 5))
+
+    // explicit type annotation still allowed
+    let big: i64 = 1234567890
+    println("big = {}", big)
+
+    // negative numbers and char literals
+    let neg = -42
+    let c = 'A'
+    println("{} {} {}", neg, c, neg + 2)
+}

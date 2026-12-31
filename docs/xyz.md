@@ -6,13 +6,17 @@ ceremony removed: no type annotations, no semicolons, no `mut`, no `!` after
 front end lowers XYZ straight into rcc's own AST, so no external compiler and no
 temporary `.c` file is involved.
 
-    rcc hello.xyz -o hello        # compile and link
-    rcc -xyz hello.xyz -o hello   # same thing, spelled out
-    rcc -xyz2c hello.xyz          # print the C form on stdout
-    rcc -c2xyz hello.c            # print the XYZ form of a C file
+    rcc hello.xyz -o hello            # compile and link
+    rcc -xyz hello.xyz -o hello       # same thing, spelled out
+    rcc -xyz2c hello.xyz              # print the C form on stdout
+    rcc -xyz hello.c -o hello.xyz     # rewrite C into XYZ
+    rcc -xyz hello.xyz -o hello.c     # rewrite XYZ into C
+    rcc -c2xyz hello.c                # same rewrite, spelled out
 
-Files ending in `.xyz` are recognised automatically. `-O2` is the default for
-XYZ input; pass `-O0`..`-O3` to override.
+Files ending in `.xyz` are recognised automatically. With `-xyz`, an output name
+ending in `.xyz` or `.c` converts the input instead of compiling it. `-O2` is the
+default for XYZ input; pass `-O0`..`-O3` to override. One XYZ file per build,
+because a unit is lowered as a whole.
 
 ## The language in one screen
 
@@ -64,10 +68,23 @@ XYZ input; pass `-O0`..`-O3` to override.
 | `use std::fs;` | `write_file`, `read_file`, `remove_file` | Built in, no import. |
 | `s.len()` | `len(s)` | Works on strings and on arrays. |
 
+Everything else about statements is plain Rust shape: `if` / `else if` / `else`,
+`while`, `loop` with `break`, `for i in 0..n` and `for i in 0..=n`, `return`,
+`continue`, compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`), the usual
+operators, and `//` comments.
+
+Two places where XYZ deliberately differs in meaning:
+
+- `==` and `!=` on two strings compare their **contents**, not their addresses.
+- `+` is refused on strings: `"a" + b` would be pointer arithmetic in C, so the
+  compiler stops with a message that points at `concat(a, b)` instead.
+
 `println` and `print` pick the conversion from the value itself: strings print as
 `%s`, floats as `%g`, integers as `%lld`, so you never write a format letter.
-A placeholder can carry a precision, as in `{:.2}`. If the first argument holds
-no placeholder at all, the remaining arguments are appended separated by spaces.
+A placeholder can carry a precision, as in `{:.2}`, or print hex as `{:x}`. Write
+`{{` and `}}` for literal braces; a literal `%` needs no escaping. If the first
+argument holds no placeholder at all, the remaining arguments are appended
+separated by spaces.
 
 ## Built-in functions
 
@@ -86,6 +103,21 @@ no placeholder at all, the remaining arguments are appended separated by spaces.
 Every helper above is only emitted when the program actually calls it, and
 functions that are never reached from `main` are dropped before code
 generation, so a small program stays small.
+
+## Diagnostics
+
+The lowered unit keeps one line per source line and carries a `#line` directive,
+so an error found by the C back end still points at the `.xyz` file you are
+editing:
+
+    error[E0101]: undefined identifier 'undefined_name'
+     --> prog.xyz:2:13
+
+Mistakes the front end can see for itself are reported the same way: a missing
+`}`, a string joined with `+`, a parameter that is passed a number at one call
+and a string at another, or a C file handed to `-c2xyz` that uses something XYZ
+has no spelling for (`struct`, `typedef`, `enum`, `union`, `switch`, `goto`,
+`->`, `&`, `[`).
 
 ## Size
 

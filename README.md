@@ -78,6 +78,23 @@ error 2)`), so a localized Windows never puts its own text into the output.
   `.note.GNU-stack`
 * Windows: COFF, `.rdata` for string literals, no `.type`
 
+## XYZ
+
+`rcc` also compiles **XYZ**, a small language it carries itself: Rust shape with
+the ceremony removed - no type annotations, no semicolons, no `mut`, no `!`, no
+`#include`, and reading a line of input is just `input()`.
+
+```
+rcc hello.xyz -o hello            # compile
+rcc -xyz hello.c -o hello.xyz     # rewrite C into XYZ
+rcc -xyz hello.xyz -o hello.c     # rewrite XYZ into C
+```
+
+The front end lowers XYZ in memory, so no temporary `.c` file and no external
+compiler is involved, and a diagnostic still points at the `.xyz` line that is
+wrong. See [docs/xyz.md](docs/xyz.md) for the whole language, or
+`examples/xyz-hello.xyz`, `examples/xyz-tour.xyz` and `examples/xyz-loops.xyz`.
+
 ## Targets
 
 | Target | Status |
