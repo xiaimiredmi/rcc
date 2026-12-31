@@ -47,8 +47,10 @@ fn main() {
     print("how many numbers (1..16)? ")
     let n = input_int()
     if n < 1 || n > 16 {
-        println("out of range")
-        return 1
+        // An empty line, a non-number or no input at all arrives here as 0, so
+        // the message says what was expected instead of blaming the range only.
+        println("expected a whole number from 1 to 16, got {}", n)
+        return 2
     }
 
     // A hand rolled generator, so the run is repeatable.

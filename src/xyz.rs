@@ -193,6 +193,7 @@ fn lower(src: &str, file: &str, annotate: bool) -> Result<String, String> {
                  \x20   char buf[1024];\n\
                  \x20   unsigned long n;\n\
                  \x20   char *r;\n\
+                 \x20   fflush(stdout);\n\
                  \x20   if (!fgets(buf, 1024, stdin)) return (char *)\"\";\n\
                  \x20   n = strlen(buf);\n\
                  \x20   while (n > 0 && (buf[n - 1] == '\\n' || buf[n - 1] == '\\r')) buf[n - 1] = 0, n--;\n\
@@ -207,6 +208,7 @@ fn lower(src: &str, file: &str, annotate: bool) -> Result<String, String> {
             helpers.push_str(
                 "static long long __xyz_input_int(void) {\n\
                  \x20   char buf[64];\n\
+                 \x20   fflush(stdout);\n\
                  \x20   if (!fgets(buf, 64, stdin)) return 0;\n\
                  \x20   return strtoll(buf, 0, 10);\n\
                  }\n",
@@ -216,6 +218,7 @@ fn lower(src: &str, file: &str, annotate: bool) -> Result<String, String> {
             helpers.push_str(
                 "static double __xyz_input_float(void) {\n\
                  \x20   char buf[64];\n\
+                 \x20   fflush(stdout);\n\
                  \x20   if (!fgets(buf, 64, stdin)) return 0.0;\n\
                  \x20   return strtod(buf, 0);\n\
                  }\n",
