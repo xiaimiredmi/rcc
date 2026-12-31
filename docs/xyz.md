@@ -114,10 +114,10 @@ editing:
      --> prog.xyz:2:13
 
 Mistakes the front end can see for itself are reported the same way: a missing
-`}`, a string joined with `+`, a parameter that is passed a number at one call
-and a string at another, or a C file handed to `-c2xyz` that uses something XYZ
-has no spelling for (`struct`, `typedef`, `enum`, `union`, `switch`, `goto`,
-`->`, `&`, `[`).
+`}`, a string joined with `+`, a call with the wrong number of arguments, a
+parameter that is passed a number at one call and a string at another, or a C
+file handed to `-c2xyz` that uses something XYZ has no spelling for (`struct`,
+`typedef`, `enum`, `union`, `switch`, `goto`, `->`, `&`, `[`).
 
 ## Size
 

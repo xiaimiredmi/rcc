@@ -106,6 +106,8 @@ struct Tr {
     call_kinds: HashMap<String, Vec<String>>,
     /// Problems that only show up once types are known.
     errors: Vec<String>,
+    /// "fn name" -> how many parameters it declares.
+    arity: HashMap<String, usize>,
 }
 
 struct FnState {
@@ -141,6 +143,7 @@ fn lower(src: &str, file: &str, annotate: bool) -> Result<String, String> {
             param_hints: hints.clone(),
             call_kinds: HashMap::new(),
             errors: Vec::new(),
+            arity: HashMap::new(),
         };
         t.run(file)?;
         let mut changed = false;
@@ -526,6 +529,7 @@ impl Tr {
         } else {
             params.join(", ")
         };
+        self.arity.insert(name.clone(), idx_p);
         let is_main = name == "main";
         if is_main {
             ret = "int".to_string();
@@ -960,10 +964,28 @@ impl Tr {
                 scan = pos + 1;
                 continue;
             };
-            let kinds: Vec<String> = split_top(&code[pos + 1..close])
+            let args = split_top(&code[pos + 1..close]);
+            let given = args.iter().filter(|a| !a.trim().is_empty()).count();
+            let kinds: Vec<String> = args
                 .iter()
                 .map(|a| infer_kind(a, &self.types).to_string())
                 .collect();
+            if let Some(want) = self.arity.get(name) {
+                if given != *want {
+                    let msg = format!(
+                        "fn {} takes {} argument{} but is called with {}",
+                        name,
+                        want,
+                        if *want == 1 { "" } else { "s" },
+                        given
+                    );
+                    if !self.errors.contains(&msg) {
+                        self.errors.push(msg);
+                    }
+                    scan = close + 1;
+                    continue;
+                }
+            }
             let entry = self
                 .call_kinds
                 .entry(name.to_string())
