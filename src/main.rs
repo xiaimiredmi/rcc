@@ -294,7 +294,8 @@ fn usage() {
          xyz options:\n  \
          -xyz               compile input as XYZ regardless of its suffix\n  \
          -xyz2c             rewrite XYZ source into C source\n  \
-         -c2xyz             rewrite C source into XYZ source\n  \
+         -c2xyz             rewrite C source into XYZ source (refuses what XYZ\n  \
+         \x20                  cannot express, such as struct, typedef or ->)\n  \
          XYZ is Rust-shaped with the ceremony removed: types and semicolons are\n  \
          optional, `mut` and `#include` are not needed, print/println work out the\n  \
          format from the argument types, and input()/input_int()/input_float()\n  \
