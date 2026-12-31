@@ -1,9 +1,7 @@
-#include <stdio.h>
-
-fn main() -> i32 {
-    let a = 3;
-    let b = 3;
-    let s = a + b;
-    println!("sum = {}", s);
-    return 0;
+// tiny.xyz - folded at compile time down to a single call to puts.
+fn main() {
+    let a = 3
+    let b = 3
+    let s = a + b
+    println("sum = {}", s)
 }

@@ -154,7 +154,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     pp.define("__STDC_VERSION__", &std_ver.to_string());
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
     pp.define("__rcc__", "1");
-    pp.define("__rcc_version__", "10425");
+    pp.define("__rcc_version__", "10426");
     if abi == Abi::Win64 {
         // The bundled headers need to know that unnamed arguments walk the
         // shadow slots in eight-byte steps.
@@ -231,7 +231,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.25";
+const VERSION: &str = "1.4.26";
 const BUILD_ID: &str = "2026-12-31";
 
 fn abi_name(abi: Abi) -> &'static str {
@@ -295,7 +295,10 @@ fn usage() {
          -xyz               compile input as XYZ regardless of its suffix\n  \
          -xyz2c             rewrite XYZ source into C source\n  \
          -c2xyz             rewrite C source into XYZ source\n  \
-         a .xyz input is compiled by the XYZ front end and left on disk untouched.\n\n         \
+         XYZ is Rust-shaped with the ceremony removed: types and semicolons are\n  \
+         optional, `mut` and `#include` are not needed, print/println work out the\n  \
+         format from the argument types, and input()/input_int()/input_float()\n  \
+         read one line each. A .xyz input is compiled in memory and left untouched.\n\n         \
          an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
          -S output is rewritten per target: Linux ELF, Windows COFF.",
         version_line()

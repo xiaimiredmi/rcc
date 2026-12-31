@@ -1,20 +1,19 @@
-#include <stdio.h>
-
-fn add(a: i32, b: i32) -> i32 {
-    return a + b;
+// hello.xyz - the smallest complete XYZ program.
+// Rust shape, but every annotation is optional: no types, no semicolons, no `!`.
+fn add(a, b) {
+    return a + b
 }
 
-fn unused_helper(x: i32) -> i32 {
-    return x * 2;
+// Never called, so the compiler drops it from the object file.
+fn unused_helper(x) {
+    return x * 2
 }
 
-fn main() -> i32 {
-    let a = 3;
-    let b = 3;
-    let total = add(a, b);
-    println!("sum = {}", total);
-    if total > 5 {
-        println!("big");
+fn main() {
+    let a = 3
+    let b = 4
+    println("{} + {} = {}", a, b, add(a, b))
+    if add(a, b) > 5 {
+        println("big")
     }
-    return 0;
 }

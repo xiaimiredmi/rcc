@@ -1,0 +1,52 @@
+// tour.xyz - a guided tour of the whole XYZ dialect.
+// Everything below is plain Rust shape with the ceremony removed:
+// parameter and variable types are inferred, semicolons are optional,
+// there is no `mut`, no `!` on println, and no #include to write.
+
+fn shout(s) {
+    return concat(s, "!")
+}
+
+fn area(r) {
+    return 3.14 * r * r
+}
+
+fn main() {
+    // input() reads one line; input_int() parses one integer.
+    print("name: ")
+    let name = input()
+    print("age: ")
+    let age = input_int()
+    println("hello {}, next year you are {}", name, age + 1)
+
+    // Strings, floats and integers each pick their own formatting.
+    println("{} {} {}", shout("hi"), area(2.0), 7)
+
+    // Arrays and half-open ranges.
+    let a = [1, 2, 3, 4]
+    let total = 0
+    for i in 0..len(a) {
+        total = total + a[i]
+    }
+    println("total = {}, count = {}", total, len(a))
+
+    // while and loop, with break.
+    let n = 0
+    loop {
+        n = n + 1
+        if n >= 3 {
+            break
+        }
+    }
+    println("loop stopped at {}", n)
+    while n > 0 {
+        n = n - 1
+    }
+    println("while counted down to {}", n)
+
+    // Files.
+    if write_file("xyz-demo.txt", "saved from XYZ") {
+        println("wrote {}", read_file("xyz-demo.txt"))
+        remove_file("xyz-demo.txt")
+    }
+}
