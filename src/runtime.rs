@@ -895,6 +895,19 @@ vfscanf:
   ret
 "#;
 const LIBC: &str = r#"
+/* errno storage. The SysV startup code owns a thread-local cell and hands out
+   its address, so every thread keeps its own copy there. The other targets do
+   not have thread-local storage yet, so they share one cell for the process.
+   Either way `errno` is an lvalue, as <errno.h> promises. */
+#ifdef __RCC_ERRNO_TLS__
+int *__errno_location(void);
+#else
+static int __rcc_errno_cell;
+int *__errno_location(void) {
+    return &__rcc_errno_cell;
+}
+#endif
+#define __rcc_errno_store (*__errno_location())
 typedef struct _RCC_FILE FILE;
 int __sys_write(int fd, char *buf, long n);
 long __sys_brk(long addr);
@@ -1289,8 +1302,8 @@ static int __fmt_fixed(char *buf, int cap, int pos, double *pv, int prec, int w,
     // then the fraction is pulled out one digit at a time and rounded at the
     // end, so the result is correct for the full 64-bit range.
     double v = *pv;
-    char tmp[80];
-    char dig[40];
+    char tmp[420];
+    char dig[340];
     char fd[20];
     int n = 0;
     int i = 0;
@@ -1306,28 +1319,53 @@ static int __fmt_fixed(char *buf, int cap, int pos, double *pv, int prec, int w,
     }
     if (prec > 17) prec = 17;
     if (prec < 0) prec = 0;
-    // Powers of ten stay exact in a double up to 1e22, which bounds the range
-    // the digit walk can cover; far larger magnitudes are saturated
-    if (v > 1e22) v = 1e22;
-    rem = v;
-    p = 1.0;
-    while (p * 10.0 <= rem) p = p * 10.0;
-    while (p >= 1.0) {
-        int d = 0;
-        while (rem >= p && d < 9) {
-            rem = rem - p;
-            d = d + 1;
+    // Powers of ten stay exact in a double only up to 1e22, so the walk below
+    // covers magnitudes up to that. Larger values print 17 significant digits
+    // followed by zeros: a double carries no more precision than that, and the
+    // exact decimal expansion of 1e300 would need big-integer arithmetic.
+    if (v > 1e22) {
+        double a = v;
+        int e10 = 0;
+        while (a >= 10.0) {
+            a = a / 10.0;
+            e10 = e10 + 1;
         }
-        dig[nd] = (char)(48 + d);
-        nd = nd + 1;
-        p = p / 10.0;
-    }
-    for (j = 0; j < prec; j++) {
-        int d;
-        rem = rem * 10.0;
-        d = (int)rem;
-        fd[j] = (char)(48 + d);
-        rem = rem - (double)d;
+        nd = 0;
+        for (j = 0; j < 17; j = j + 1) {
+            int d = (int)a;
+            if (d < 0) d = 0;
+            if (d > 9) d = 9;
+            dig[nd] = (char)(48 + d);
+            nd = nd + 1;
+            a = (a - (double)d) * 10.0;
+        }
+        while (nd < e10 + 1) {
+            dig[nd] = '0';
+            nd = nd + 1;
+        }
+        for (j = 0; j < prec; j = j + 1) fd[j] = '0';
+        rem = 0.0;
+    } else {
+        rem = v;
+        p = 1.0;
+        while (p * 10.0 <= rem) p = p * 10.0;
+        while (p >= 1.0) {
+            int d = 0;
+            while (rem >= p && d < 9) {
+                rem = rem - p;
+                d = d + 1;
+            }
+            dig[nd] = (char)(48 + d);
+            nd = nd + 1;
+            p = p / 10.0;
+        }
+        for (j = 0; j < prec; j++) {
+            int d;
+            rem = rem * 10.0;
+            d = (int)rem;
+            fd[j] = (char)(48 + d);
+            rem = rem - (double)d;
+        }
     }
     if (rem > 0.5) {
         roundup = 1;
@@ -1693,6 +1731,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
     int pi = __rcc_fi0;
 #endif
     int lng = 0;
+    int lcount = 0;
     int w = 0;
     int zf = 0;
     int lj = 0;
@@ -1721,6 +1760,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
             continue;
         }
         lng = 0;
+        lcount = 0;
         w = 0;
         zf = 0;
         lj = 0;
@@ -1752,6 +1792,7 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
         }
         while (*fmt == 'l') {
             lng = 1;
+            lcount = lcount + 1;
             fmt = fmt + 1;
         }
         if (*fmt == 'L') {
@@ -1817,6 +1858,15 @@ int __rcc_format2(char *buf, int cap, char *fmt) {
 #endif
 
         // Without the l modifier treat it as 32-bit, matching C int semantics
+#if defined(__RCC_LONG32__) || defined(__RCC_WIN64__) || defined(__RCC_I386__) || defined(__RCC_ILP32__)
+        /* `long` is 32 bits on these targets as well, but the argument slot is
+           fetched as a full 64-bit word, so the declared width has to be
+           clamped here instead of trusting the upper half. */
+        if (lcount == 1 && conv != 'p' && conv != 's' && conv != 'c') {
+            v = v & 4294967295;
+            if ((conv == 'd' || conv == 'i') && v >= 2147483648) v = v - 4294967296;
+        }
+#endif
 #ifndef __RCC_ILP32__
         if (!lng && conv != 'p' && conv != 's' && conv != 'c') {
             if (conv == 'd' || conv == 'i') v = (v << 32) >> 32;
@@ -2054,11 +2104,54 @@ char *strtok(char *s, char *delim) {
 }
 
 char *strerror(int errnum) {
+#ifdef __RCC_WIN__
+    /* Windows error codes reach errno straight from GetLastError, so the
+       access-denied ones answer for themselves. */
+    if (errnum == 5 || errnum == 32) return "Permission denied";
+#endif
     switch (errnum) {
-        case 0: return "Success";
+        case 0: return "No error";
+        case 1: return "Operation not permitted";
         case 2: return "No such file or directory";
+        case 3: return "No such process";
+        case 4: return "Interrupted system call";
+        case 5: return "I/O error";
+        case 6: return "No such device or address";
+        case 7: return "Argument list too long";
+        case 8: return "Exec format error";
+        case 9: return "Bad file descriptor";
+        case 10: return "No child processes";
+        case 11: return "Resource temporarily unavailable";
+        case 12: return "Not enough memory";
         case 13: return "Permission denied";
+        case 14: return "Bad address";
+        case 16: return "Device or resource busy";
+        case 17: return "File exists";
+        case 18: return "Cross-device link";
+        case 19: return "No such device";
+        case 20: return "Not a directory";
+        case 21: return "Is a directory";
         case 22: return "Invalid argument";
+        case 23: return "Too many open files in system";
+        case 24: return "Too many open files";
+        case 25: return "Inappropriate I/O control operation";
+        case 27: return "File too large";
+        case 28: return "No space left on device";
+        case 29: return "Invalid seek";
+        case 30: return "Read-only file system";
+        case 32: return "Broken pipe";
+        case 33: return "Domain error";
+        case 34: return "Result too large";
+        case 35: return "Resource deadlock avoided";
+        case 36: return "File name too long";
+        case 37: return "No locks available";
+        case 38: return "Function not implemented";
+        case 39: return "Directory not empty";
+        case 40: return "Too many levels of symbolic links";
+        case 75: return "Value too large for defined data type";
+        case 84: return "Illegal byte sequence";
+        case 95: return "Not supported";
+        case 110: return "Connection timed out";
         default: return "Unknown error";
     }
 }
@@ -2102,7 +2195,9 @@ char *memmove(char *d, char *s, long n) {
 int memcmp(char *a, char *b, long n) {
     long i = 0;
     while (i < n) {
-        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
+        /* Only the sign is defined by the standard, and the Windows C runtime
+           returns -1/0/1, so normalise instead of exposing the difference. */
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
         i = i + 1;
     }
     return 0;
@@ -2597,22 +2692,39 @@ static char *__rcc_skip_space(char *p) {
 }
 
 /* Consume the digits of a number in `base`, leaving `*end` on the first
-   character that is not one of them. */
-static unsigned long __rcc_digits(char *p, int base, char **end) {
+   character that is not one of them. The accumulation happens in 64 bits so
+   the 32-bit `long` targets can clamp instead of wrapping; `*over` reports a
+   value that does not even fit in 64 bits. */
+static unsigned long long __rcc_digits(char *p, int base, char **end, int *over) {
     int d;
-    unsigned long v = 0;
+    unsigned long long v = 0;
+    unsigned long long lim = 18446744073709551615ULL;
+    *over = 0;
     while (*p) {
         if (*p >= 48 && *p <= 57) d = (int)(*p) - 48;
         else if (*p >= 97 && *p <= 122) d = (int)(*p) - 97 + 10;
         else if (*p >= 65 && *p <= 90) d = (int)(*p) - 65 + 10;
         else break;
         if (d >= base) break;
-        v = v * (unsigned long)base + (unsigned long)d;
+        if (v > (lim - (unsigned long long)d) / (unsigned long long)base) {
+            *over = 1;
+            v = lim;
+        } else {
+            v = v * (unsigned long long)base + (unsigned long long)d;
+        }
         p = p + 1;
     }
     if (end) *end = p;
     return v;
 }
+
+#if defined(__RCC_LONG32__) || defined(__RCC_WIN64__) || defined(__RCC_I386__) || defined(__RCC_ILP32__)
+#define __RCC_LONG_MAX_64 2147483647ULL
+#define __RCC_ULONG_MAX_64 4294967295ULL
+#else
+#define __RCC_LONG_MAX_64 9223372036854775807ULL
+#define __RCC_ULONG_MAX_64 18446744073709551615ULL
+#endif
 
 /* Resolve `base == 0` the way the standard says: a 0x prefix means 16, a
    leading 0 means 8, anything else is 10. A base of 16 also accepts 0x, which
@@ -2637,9 +2749,11 @@ static char *__rcc_int_start(char *p, int *base) {
 
 long strtol(char *s, char **end, int base) {
     int sign = 1;
+    int over = 0;
     char *p;
     char *start;
-    unsigned long v;
+    char *stop = 0;
+    unsigned long long v;
     if (base != 0 && (base < 2 || base > 36)) {
         if (end) *end = s;
         return 0;
@@ -2652,9 +2766,19 @@ long strtol(char *s, char **end, int base) {
         p = p + 1;
     }
     start = __rcc_int_start(p, &base);
-    v = __rcc_digits(start, base, end);
-    if (end && *end == start) *end = s;
-    if (sign < 0) return (long)(0UL - v);
+    v = __rcc_digits(start, base, &stop, &over);
+    if (end) *end = (stop == start) ? s : stop;
+    if (sign < 0) {
+        if (over || v > __RCC_LONG_MAX_64 + 1ULL) {
+            __rcc_errno_store = 34;
+            return (long)(-__RCC_LONG_MAX_64 - 1ULL);
+        }
+        return (long)(0ULL - v);
+    }
+    if (over || v > __RCC_LONG_MAX_64) {
+        __rcc_errno_store = 34;
+        return (long)__RCC_LONG_MAX_64;
+    }
     return (long)v;
 }
 
@@ -2664,9 +2788,11 @@ long atol(char *s) {
 
 unsigned long strtoul(char *s, char **end, int base) {
     int sign = 1;
+    int over = 0;
     char *p;
     char *start;
-    unsigned long v;
+    char *stop = 0;
+    unsigned long long v;
     if (base != 0 && (base < 2 || base > 36)) {
         if (end) *end = s;
         return 0;
@@ -2679,18 +2805,78 @@ unsigned long strtoul(char *s, char **end, int base) {
         p = p + 1;
     }
     start = __rcc_int_start(p, &base);
-    v = __rcc_digits(start, base, end);
-    if (end && *end == start) *end = s;
-    if (sign < 0) v = 0UL - v;
-    return v;
+    v = __rcc_digits(start, base, &stop, &over);
+    if (end) *end = (stop == start) ? s : stop;
+    if (over || v > __RCC_ULONG_MAX_64) {
+        __rcc_errno_store = 34;
+        v = __RCC_ULONG_MAX_64;
+    }
+    if (sign < 0) v = 0ULL - v;
+    return (unsigned long)v;
 }
 
 long long strtoll(char *s, char **end, int base) {
-    return (long long)strtol(s, end, base);
+    int sign = 1;
+    int over = 0;
+    char *p;
+    char *start;
+    char *stop = 0;
+    unsigned long long v;
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (end) *end = s;
+        return 0;
+    }
+    p = __rcc_skip_space(s);
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    start = __rcc_int_start(p, &base);
+    v = __rcc_digits(start, base, &stop, &over);
+    if (end) *end = (stop == start) ? s : stop;
+    if (sign < 0) {
+        if (over || v > 9223372036854775808ULL) {
+            __rcc_errno_store = 34;
+            return -9223372036854775807LL - 1LL;
+        }
+        return (long long)(0ULL - v);
+    }
+    if (over || v > 9223372036854775807ULL) {
+        __rcc_errno_store = 34;
+        return 9223372036854775807LL;
+    }
+    return (long long)v;
 }
 
 unsigned long long strtoull(char *s, char **end, int base) {
-    return (unsigned long long)strtoul(s, end, base);
+    int sign = 1;
+    int over = 0;
+    char *p;
+    char *start;
+    char *stop = 0;
+    unsigned long long v;
+    if (base != 0 && (base < 2 || base > 36)) {
+        if (end) *end = s;
+        return 0;
+    }
+    p = __rcc_skip_space(s);
+    if (*p == '-') {
+        sign = -1;
+        p = p + 1;
+    } else if (*p == '+') {
+        p = p + 1;
+    }
+    start = __rcc_int_start(p, &base);
+    v = __rcc_digits(start, base, &stop, &over);
+    if (end) *end = (stop == start) ? s : stop;
+    if (over) {
+        __rcc_errno_store = 34;
+        v = 18446744073709551615ULL;
+    }
+    if (sign < 0) v = 0ULL - v;
+    return v;
 }
 
 long long imaxabs(long long v) {
@@ -2760,7 +2946,13 @@ double strtod(char *s, char **end) {
         v = v * 0.1;
         exp = exp + 1;
     }
-    return v * (double)sign;
+    v = v * (double)sign;
+    /* A value that overflows a double comes back as +-inf with ERANGE set,
+       which is what glibc, musl and the MSVC runtime all do. */
+    if (!(v <= 1.7976931348623157e308) || !(v >= -1.7976931348623157e308)) {
+        __rcc_errno_store = 34;
+    }
+    return v;
 }
 
 double atof(char *s) {
@@ -2971,7 +3163,6 @@ FILE *stderr;
  * time instead of with static initialisers. Every stdio entry point calls this
  * before it touches a FILE pointer, and _start calls it once before main. */
 static int __rcc_stdio_ready;
-static int __rcc_errno_store;
 void __rcc_stdio_setup(void) {
     if (__rcc_stdio_ready != 0) return;
     __rcc_stdio_ready = 1;
@@ -3823,11 +4014,7 @@ int __rcc_vscan(char *fmt) {
 void perror(char *s) {
     char *m;
     long n;
-    m = "error";
-    if (__rcc_errno_store == 2) m = "No such file or directory";
-    if (__rcc_errno_store == 3) m = "No such file or directory";
-    if (__rcc_errno_store == 5) m = "Permission denied";
-    if (__rcc_errno_store == 32) m = "Permission denied";
+    m = strerror(__rcc_errno_store);
     if (s && *s) {
         n = 0;
         while (s[n]) n = n + 1;
@@ -4802,12 +4989,19 @@ pub fn objects(
     if abi == Abi::SysV {
         // x86-64 Linux backend: enables the time/clock syscall wrappers.
         pp.define("__RCC_X64__", "1");
+        // The ELF startup code provides the thread-local errno cell.
+        pp.define("__RCC_ERRNO_TLS__", "1");
     }
     if matches!(abi, Abi::I386 | Abi::Win32) {
         pp.define("__RCC_I386__", "1");
     }
     if matches!(abi, Abi::I386 | Abi::Arm7) {
         pp.define("__RCC_ILP32__", "1");
+    }
+    if matches!(abi, Abi::Win64 | Abi::Win32 | Abi::I386 | Abi::Arm7) {
+        // `long` is 32 bits wide on these targets, so the strto* family and the
+        // formatter have to clamp to 32 bits instead of assuming LP64.
+        pp.define("__RCC_LONG32__", "1");
     }
     let toks = pp
         .preprocess_str(LIBC, "<rcc-runtime>")

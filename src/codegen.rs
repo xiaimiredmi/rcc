@@ -848,8 +848,8 @@ impl Codegen {
 
     fn load(&mut self, ty: &Ty) -> Result<(), String> {
         match ty {
-            Ty::Char => self.w("  movsbl (%rax), %eax"),
-            Ty::Short => self.w("  movswl (%rax), %eax"),
+            Ty::Char => self.w("  movsbq (%rax), %rax"),
+            Ty::Short => self.w("  movswq (%rax), %rax"),
             Ty::Int => self.w("  movslq (%rax), %rax"),
             Ty::Long | Ty::Ptr(_) => self.w("  mov (%rax), %rax"),
             Ty::Double => self.w("  movsd (%rax), %xmm0"),
@@ -2079,6 +2079,8 @@ impl Codegen {
                 self.depth -= (ntotal + 1) as i32;
                 if has_sret {
                     self.emit(format_args!("  lea {}(%rbp), %rax", sret_off));
+                } else {
+                    self.extend_value(ret);
                 }
             }
             NodeKind::Call {
@@ -2176,6 +2178,11 @@ impl Codegen {
                 self.depth -= ntotal as i32;
                 if has_sret {
                     self.emit(format_args!("  lea {}(%rbp), %rax", sret_off));
+                } else {
+                    // The ABI only guarantees the low half of a narrow integer
+                    // return value, so sign extend it before anything compares
+                    // the result as a full 64-bit word.
+                    self.extend_value(ret);
                 }
             }
         }

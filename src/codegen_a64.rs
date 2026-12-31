@@ -908,6 +908,8 @@ impl CodegenA64 {
                 self.depth -= (n_all + 1) as i32;
                 if has_sret {
                     self.e.local_addr(X0, sret_off);
+                } else {
+                    self.truncate_to(ret);
                 }
             }
             NodeKind::Call {
@@ -999,6 +1001,10 @@ impl CodegenA64 {
                 self.depth -= n_all as i32;
                 if has_sret {
                     self.e.local_addr(X0, sret_off);
+                } else {
+                    // AAPCS64 leaves the upper half of a narrow integer return
+                    // value unspecified; sign extend before later 64-bit use.
+                    self.truncate_to(ret);
                 }
             }
         }

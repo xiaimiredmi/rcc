@@ -14,9 +14,18 @@
 #define INT_MIN (-2147483647 - 1)
 #define INT_MAX 2147483647
 #define UINT_MAX 4294967295U
+/* Windows x64 and the 32-bit targets keep `long` at 32 bits, even when a
+   pointer is eight bytes wide, so the long limits follow the target width
+   instead of assuming LP64. */
+#if defined(__rcc_win64_abi__) || defined(__rcc_ilp32_abi__)
+#define LONG_MIN (-2147483647L - 1)
+#define LONG_MAX 2147483647L
+#define ULONG_MAX 4294967295UL
+#else
 #define LONG_MIN (-9223372036854775807L - 1)
 #define LONG_MAX 9223372036854775807L
 #define ULONG_MAX 18446744073709551615UL
+#endif
 #define LLONG_MIN (-9223372036854775807LL - 1)
 #define LLONG_MAX 9223372036854775807LL
 #define ULLONG_MAX 18446744073709551615ULL
