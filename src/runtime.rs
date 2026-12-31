@@ -3428,19 +3428,22 @@ int fseek(FILE *fp, long off, int whence) {
     long r;
     if (!f || f->fd < 0) return -1;
     f->eof = 0;
-#if defined(__RCC_WIN64__)
+#if defined(__RCC_WIN__)
     h = f->fd;
     if (h == 1) h = __rcc_GetStdHandle(-11);
     if (h == 2) h = __rcc_GetStdHandle(-12);
+#ifdef __RCC_WIN64__
     hi = (long)((long long)off >> 32);
+#else
+    /* On the 32-bit targets `long` is 32 bits wide and long long collapses to
+       the same width, so a shift by 32 would be undefined; the high word of a
+       file offset is always zero there. */
+    hi = 0;
+#endif
     r = __rcc_SetFilePointer(h, off, &hi, whence);
     return r == -1 ? -1 : 0;
-#elif defined(__RCC_X64__)
-    return __sys_lseek(f->fd, off, whence) < 0 ? -1 : 0;
 #else
-    (void)off;
-    (void)whence;
-    return -1;
+    return __sys_lseek(f->fd, off, whence) < 0 ? -1 : 0;
 #endif
 }
 
@@ -3450,17 +3453,15 @@ long ftell(FILE *fp) {
     long hi;
     long lo;
     if (!f || f->fd < 0) return -1;
-#if defined(__RCC_WIN64__)
+#if defined(__RCC_WIN__)
     h = f->fd;
     if (h == 1) h = __rcc_GetStdHandle(-11);
     if (h == 2) h = __rcc_GetStdHandle(-12);
     hi = 0;
     lo = __rcc_SetFilePointer(h, 0, &hi, 1);
     return lo;
-#elif defined(__RCC_X64__)
-    return __sys_lseek(f->fd, 0, 1);
 #else
-    return -1;
+    return __sys_lseek(f->fd, 0, 1);
 #endif
 }
 
@@ -3586,13 +3587,9 @@ FILE *freopen(char *path, char *mode, FILE *fp) {
 
 #if !defined(__RCC_X64__) && !defined(__RCC_WIN64__)
 // The variadic formatting shim only exists on x86-64; other backends return
-// an explicit failure instead of silently producing wrong output.
-int fprintf(FILE *fp, char *fmt) {
-    (void)fp;
-    (void)fmt;
-    return -1;
-}
-
+// an explicit failure instead of silently producing wrong output. fprintf is
+// not in this list: every backend's crt()/crt_win32() grows a shim for it and
+// hands the walk to __rcc_vfprintf2, exactly like printf.
 int vprintf(char *fmt, void *ap) {
     (void)fmt;
     (void)ap;

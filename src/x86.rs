@@ -706,6 +706,9 @@ pub fn crt() -> Result<Object, String> {
     // _start: main(argc, argv)
     e.label("_start");
     e.global("_start");
+    // stdin/stdout/stderr are plain file-scope pointers, and this backend does
+    // not patch pointer initialisers, so the C startup has to install them.
+    e.call("__rcc_stdio_setup");
     e.load(EAX, ESP, 0, 4); // argc
     e.lea_esp(ECX, 4); // argv
     e.push(ECX);
@@ -782,6 +785,21 @@ pub fn crt() -> Result<Object, String> {
     e.mov_rr(EBP, ESP);
     e.push(EBX);
     e.mov_ri(EAX, 3);
+    e.load(EBX, EBP, 8, 4);
+    e.load(ECX, EBP, 12, 4);
+    e.load(EDX, EBP, 16, 4);
+    e.int80();
+    e.pop(EBX);
+    e.pop(EBP);
+    e.ret();
+
+    // __sys_lseek(fd, off, whence): the C library needs it for fseek/ftell
+    e.label("__sys_lseek");
+    e.global("__sys_lseek");
+    e.push(EBP);
+    e.mov_rr(EBP, ESP);
+    e.push(EBX);
+    e.mov_ri(EAX, 19);
     e.load(EBX, EBP, 8, 4);
     e.load(ECX, EBP, 12, 4);
     e.load(EDX, EBP, 16, 4);
@@ -890,6 +908,29 @@ pub fn crt() -> Result<Object, String> {
     e.push(EAX);
     e.call("__rcc_vprintf2");
     e.add_ri(ESP, 4);
+    e.pop(EBP);
+    e.ret();
+
+    // fprintf(f, fmt, ...): cdecl, the stream picks the fd, the rest is printf
+    e.label("fprintf");
+    e.global("fprintf");
+    e.push(EBP);
+    e.mov_rr(EBP, ESP);
+    e.addr_of(EAX, "__rcc_regs");
+    e.mov_ri(ECX, 0);
+    e.store(ECX, EAX, 0, 4);
+    e.addr_of(EAX, "__rcc_nreg");
+    e.store(ECX, EAX, 0, 4);
+    e.addr_of(EAX, "__rcc_stk");
+    e.lea_esp(ECX, 16); // first variadic argument
+    e.store(ECX, EAX, 0, 4);
+    e.load(EAX, EBP, 12, 4);
+    e.push(EAX); // fmt
+    e.load(EAX, EBP, 8, 4);
+    e.load(EAX, EAX, 0, 4); // the stream's fd is the first member of _RCC_FILE
+    e.push(EAX); // fd
+    e.call("__rcc_vfprintf2");
+    e.add_ri(ESP, 8);
     e.pop(EBP);
     e.ret();
 
@@ -1054,6 +1095,9 @@ pub fn crt_win32() -> Result<Object, String> {
     // stdout, ExitProcess(exit code)
     e.label("mainCRTStartup");
     e.global("mainCRTStartup");
+    // this backend does not patch pointer initialisers, so stdin/stdout/stderr
+    // have to be bound before main runs, exactly like the Linux i386 entry
+    e.call("__rcc_stdio_setup");
     e.call_ind("__imp_GetCommandLineA");
     e.push(EAX);
     e.call("__rcc_build_args");
@@ -1176,6 +1220,10 @@ pub fn crt_win32() -> Result<Object, String> {
     win32_thunk(&mut e, "__rcc_Sleep", "__imp_Sleep", 1);
     win32_thunk(&mut e, "__rcc_DeleteFileA", "__imp_DeleteFileA", 1);
     win32_thunk(&mut e, "__rcc_MoveFileA", "__imp_MoveFileA", 2);
+    win32_thunk(&mut e, "__rcc_SetFilePointer", "__imp_SetFilePointer", 4);
+    win32_thunk(&mut e, "__rcc_GetLastError", "__imp_GetLastError", 0);
+    win32_thunk(&mut e, "__rcc_GetTickCount64", "__imp_GetTickCount64", 0);
+    win32_thunk(&mut e, "__rcc_GetEnvironmentStringsA", "__imp_GetEnvironmentStringsA", 0);
 
     // __rcc_vla(n): reserve n bytes of stack, return the new stack pointer
     e.label("__rcc_vla");
@@ -1207,6 +1255,29 @@ pub fn crt_win32() -> Result<Object, String> {
     e.push(EAX);
     e.call("__rcc_vprintf2");
     e.add_ri(ESP, 4);
+    e.pop(EBP);
+    e.ret();
+
+    // fprintf(f, fmt, ...): cdecl, the stream picks the fd, the rest is printf
+    e.label("fprintf");
+    e.global("fprintf");
+    e.push(EBP);
+    e.mov_rr(EBP, ESP);
+    e.addr_of(EAX, "__rcc_regs");
+    e.mov_ri(ECX, 0);
+    e.store(ECX, EAX, 0, 4);
+    e.addr_of(EAX, "__rcc_nreg");
+    e.store(ECX, EAX, 0, 4);
+    e.addr_of(EAX, "__rcc_stk");
+    e.lea_esp(ECX, 16); // first variadic argument
+    e.store(ECX, EAX, 0, 4);
+    e.load(EAX, EBP, 12, 4);
+    e.push(EAX); // fmt
+    e.load(EAX, EBP, 8, 4);
+    e.load(EAX, EAX, 0, 4); // the stream's fd is the first member of _RCC_FILE
+    e.push(EAX); // fd
+    e.call("__rcc_vfprintf2");
+    e.add_ri(ESP, 8);
     e.pop(EBP);
     e.ret();
 

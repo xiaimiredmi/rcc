@@ -621,6 +621,8 @@ pub struct SysNums {
     pub open: u32,
     pub close: u32,
     pub brk: u32,
+    /// lseek was in the original syscall table on every Linux architecture
+    pub lseek: u32,
 }
 
 pub const SYS_ARM_LINUX: SysNums = SysNums {
@@ -630,6 +632,7 @@ pub const SYS_ARM_LINUX: SysNums = SysNums {
     open: 5,
     close: 6,
     brk: 45,
+    lseek: 19,
 };
 
 pub fn crt() -> Result<Object, String> {
@@ -649,6 +652,9 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.mov_imm(R10, 1 << 20);
     e.add_reg(R12, R12, R10);
     e.mov_reg(SP, R12); // sp = __rcc_stack + 1MiB
+    // stdin/stdout/stderr are plain file-scope pointers, and this backend does
+    // not patch pointer initialisers, so the C startup has to install them.
+    e.bl("__rcc_stdio_setup");
     e.bl("main");
     e.bl("exit");
     e.label(".L.a32_hang");
@@ -696,6 +702,13 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.label("__sys_read");
     e.global("__sys_read");
     e.mov_imm(R7, sys.read as i64);
+    e.svc(0);
+    e.ret();
+
+    // __sys_lseek(fd, off, whence): the C library needs it for fseek/ftell
+    e.label("__sys_lseek");
+    e.global("__sys_lseek");
+    e.mov_imm(R7, sys.lseek as i64);
     e.svc(0);
     e.ret();
 
@@ -776,6 +789,45 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.add_imm(R10, R11, 8);
     e.str_ri(R10, R12, 0);
     e.bl("__rcc_vprintf2");
+    e.mov_reg(SP, R11);
+    e.pop_mask((1 << R11) | (1 << PC));
+
+    // ---- fprintf(f, fmt, ...): same walk as printf, but the stream picks fd ----
+    e.label("fprintf");
+    e.global("fprintf");
+    e.push_mask((1 << R11) | (1 << LR));
+    e.mov_reg(R11, SP);
+    e.sub_imm(SP, SP, 64);
+    e.str_ri(R0, SP, 0); // FILE *
+    e.str_ri(R1, SP, 4); // fmt
+    e.str_ri(R2, SP, 8); // regs[0]
+    e.str_ri(R3, SP, 12); // regs[1]
+    e.addr_of(R12, "__rcc_fregs");
+    e.vstr_f64(D0, R12, 0);
+    e.vstr_f64(D1, R12, 8);
+    e.vstr_f64(D2, R12, 16);
+    e.vstr_f64(D3, R12, 24);
+    e.vstr_f64(D4, R12, 32);
+    e.vstr_f64(D5, R12, 40);
+    e.vstr_f64(D6, R12, 48);
+    e.vstr_f64(D7, R12, 56);
+    e.addr_of(R12, "__rcc_nfreg");
+    e.mov_imm(R10, 8);
+    e.str_ri(R10, R12, 0);
+    e.addr_of(R12, "__rcc_regs");
+    e.mov_reg(R10, SP);
+    e.add_imm(R10, R10, 8); // regs[0] = R2 (FILE* and fmt occupy SP+0/4)
+    e.str_ri(R10, R12, 0);
+    e.addr_of(R12, "__rcc_nreg");
+    e.mov_imm(R10, 2);
+    e.str_ri(R10, R12, 0);
+    e.addr_of(R12, "__rcc_stk");
+    e.add_imm(R10, R11, 8);
+    e.str_ri(R10, R12, 0);
+    e.ldr_ri(R0, SP, 0);
+    e.ldr_ri(R0, R0, 0); // the stream's fd is the first member of _RCC_FILE
+    e.ldr_ri(R1, SP, 4);
+    e.bl("__rcc_vfprintf2");
     e.mov_reg(SP, R11);
     e.pop_mask((1 << R11) | (1 << PC));
 

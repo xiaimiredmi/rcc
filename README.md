@@ -885,6 +885,11 @@ These are known and tracked:
 * `typeof_unqual` and `#embed` are not implemented.
 * `%.Nf` may differ from glibc in the last digit exactly on a .5 boundary.
 * Bit-fields wider than their base type are rejected rather than truncated.
+* On the 32-bit targets (i386, win32, armv7) there is no wider-than-pointer
+  integer type: `long long` is four bytes there, exactly like `long`, so
+  `sizeof(long long) == 4` and a shift by 32 or more is applied modulo 32.
+  A program that needs 64-bit integers has to be built for a 64-bit target.
+  The 64-bit targets (linux x86-64, windows x86-64, aarch64) are unaffected.
 
 ## Tests
 

@@ -602,6 +602,8 @@ pub struct SysNums {
     /// The openat syscall number (aarch64 has no open, only openat)
     pub openat: u32,
     pub close: u32,
+    /// lseek was in the original syscall table on every Linux architecture
+    pub lseek: u32,
 }
 
 pub const SYS_LINUX: SysNums = SysNums {
@@ -611,6 +613,7 @@ pub const SYS_LINUX: SysNums = SysNums {
     brk: Some(214),
     openat: 56,
     close: 57,
+    lseek: 62,
 };
 pub const SYS_DARWIN: SysNums = SysNums {
     write: 0x2000004,
@@ -619,6 +622,7 @@ pub const SYS_DARWIN: SysNums = SysNums {
     brk: None,
     openat: 0x2000038,
     close: 0x2000006,
+    lseek: 0x20000C7,
 };
 
 pub fn crt() -> Result<Object, String> {
@@ -640,6 +644,9 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.mov_imm(X9, 1 << 20);
     e.add_reg(X10, X10, X9);
     e.add_imm(SP, X10, 0); // sp = __rcc_stack + 1MiB (in the ADD immediate form Rd=31 is SP)
+    // stdin/stdout/stderr are plain file-scope pointers, and this backend does
+    // not patch pointer initialisers, so the C startup has to install them.
+    e.bl("__rcc_stdio_setup");
     e.bl("main");
     e.bl("exit");
     e.label(".L.a64_hang");
@@ -691,6 +698,13 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.label("__sys_read");
     e.global("__sys_read");
     e.mov_imm(X8, sys.read as i64);
+    e.svc();
+    e.ret();
+
+    // lseek(fd, off, whence): the C library needs it for fseek/ftell
+    e.label("__sys_lseek");
+    e.global("__sys_lseek");
+    e.mov_imm(X8, sys.lseek as i64);
     e.svc();
     e.ret();
 
@@ -784,6 +798,47 @@ pub fn crt_sys(sys: &SysNums) -> Result<Object, String> {
     e.add_imm(X10, X29, 16);
     e.str_x(X10, X9, 0);
     e.bl("__rcc_vprintf2");
+    e.mov_reg(SP, X29);
+    e.ldp_post(X29, X30, SP);
+    e.ret();
+
+    // ---- fprintf(f, fmt, ...): same walk as printf, but the stream picks fd ----
+    e.label("fprintf");
+    e.global("fprintf");
+    e.stp_pre(X29, X30, SP);
+    e.mov_reg(X29, SP);
+    e.sub_imm(SP, SP, 96);
+    e.str_x(X0, SP, 64); // FILE *
+    e.str_x(X1, SP, 72); // fmt
+    e.stp_off(X2, X3, SP, 0);
+    e.stp_off(X4, X5, SP, 16);
+    e.str_x(6, SP, 32);
+    e.str_x(7, SP, 40);
+    e.addr_of(X9, "__rcc_fregs");
+    e.str_d(0, X9, 0);
+    e.str_d(1, X9, 8);
+    e.str_d(2, X9, 16);
+    e.str_d(3, X9, 24);
+    e.str_d(4, X9, 32);
+    e.str_d(5, X9, 40);
+    e.str_d(6, X9, 48);
+    e.str_d(7, X9, 56);
+    e.addr_of(X9, "__rcc_nfreg");
+    e.mov_imm(X10, 8);
+    e.str_w(X10, X9, 0);
+    e.addr_of(X9, "__rcc_regs");
+    e.mov_reg(X10, SP);
+    e.str_x(X10, X9, 0);
+    e.addr_of(X9, "__rcc_nreg");
+    e.mov_imm(X10, 6);
+    e.str_w(X10, X9, 0);
+    e.addr_of(X9, "__rcc_stk");
+    e.add_imm(X10, X29, 16);
+    e.str_x(X10, X9, 0);
+    e.ldr_x(X0, SP, 64);
+    e.ldr_w(X0, X0, 0); // the stream's fd is the first member of _RCC_FILE
+    e.ldr_x(X1, SP, 72);
+    e.bl("__rcc_vfprintf2");
     e.mov_reg(SP, X29);
     e.ldp_post(X29, X30, SP);
     e.ret();

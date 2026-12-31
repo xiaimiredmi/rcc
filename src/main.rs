@@ -567,8 +567,11 @@ fn pick_abi(t: &str) -> Abi {
     let is64arm = t.contains("aarch64") || t.contains("arm64");
     let darwin = t.contains("darwin") || t.contains("macos") || t.contains("osx")
         || t.contains("apple") || t.contains("macho");
-    // 32-bit Windows must be decided before the generic i386 check: both pass arguments on the stack the same way, but the image format differs
-    if t.contains("win32") || t.contains("i686-w64") || t.contains("i386-windows") {
+    // 32-bit Windows must be decided before the generic i386 check: both pass arguments on the stack the same way, but the image format differs.
+    // "windows-x86" names 32-bit too, but "windows-x86_64" / "windows-x86-64" mean the opposite, so they are excluded here on purpose.
+    if t.contains("win32") || t.contains("i686-w64") || t.contains("i386-windows")
+        || (t.contains("windows-x86") && !t.contains("x86_64") && !t.contains("x86-64"))
+    {
         return Abi::Win32;
     }
     let i386 = t.contains("i386") || t.contains("i686") || t.contains("x86-32")
