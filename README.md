@@ -93,7 +93,9 @@ rcc -xyz hello.xyz -o hello.c     # rewrite XYZ into C
 The front end lowers XYZ in memory, so no temporary `.c` file and no external
 compiler is involved, and a diagnostic still points at the `.xyz` line that is
 wrong. See [docs/xyz.md](docs/xyz.md) for the whole language, or
-`examples/xyz-hello.xyz`, `examples/xyz-tour.xyz` and `examples/xyz-loops.xyz`.
+`examples/xyz-hello.xyz`, `examples/xyz-tour.xyz`, `examples/xyz-loops.xyz` and
+`examples/xyz-torture.xyz` (every feature in one program: sorting, recursion,
+floats, strings, file round trip).
 
 ## Targets
 

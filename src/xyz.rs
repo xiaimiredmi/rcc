@@ -458,7 +458,9 @@ impl Tr {
             };
             if closes_fn {
                 let f = self.funcs.pop().unwrap();
-                if f.is_main && !f.has_return {
+                // `main` reports a status to the shell, so it always ends with an
+                // explicit `return 0;` even if an earlier branch returned.
+                if f.is_main {
                     self.out.push_str("    return 0;\n");
                 }
                 self.depth -= 1;
@@ -555,14 +557,27 @@ impl Tr {
     fn infer_return(&self, idx: usize) -> String {
         let mut depth = 0i32;
         let mut j = idx;
+        // Locals declared before the return decide what it returns, so the body
+        // is walked with its own small type environment.
+        let mut locals: HashMap<String, String> = self.types.clone();
         while j < self.lines.len() {
             let l = &self.lines[j];
             depth += count_char(l, '{') - count_char(l, '}');
             let t = l.trim();
+            let body = t.trim_start_matches("let ").trim_start_matches("var ");
+            if body.len() != t.len() {
+                if let Some((name, value)) = body.split_once('=') {
+                    let name = name.split(':').next().unwrap_or(name).trim();
+                    if !name.is_empty() {
+                        let kind = infer_kind(value.trim(), &locals).to_string();
+                        locals.insert(name.to_string(), kind);
+                    }
+                }
+            }
             if let Some(rest) = t.strip_prefix("return") {
                 let v = rest.trim().trim_end_matches(';').trim();
                 if !v.is_empty() {
-                    return match infer_kind(v, &self.types) {
+                    return match infer_kind(v, &locals) {
                         "str" => "char *".to_string(),
                         "f64" => "double".to_string(),
                         _ => "long long".to_string(),
@@ -683,7 +698,7 @@ impl Tr {
                                 fmt.push_str(&c);
                             }
                             if !arg.is_empty() {
-                                out_args.push(self.expr(&arg));
+                                out_args.push(self.arg_out(&arg));
                             }
                             k = e + 1;
                             continue;
@@ -708,7 +723,7 @@ impl Tr {
                             continue;
                         }
                         fmt.push_str(&self.conv_for(a));
-                        out_args.push(self.expr(a));
+                        out_args.push(self.arg_out(a));
                     }
                 } else {
                     fmt.push_str(&lit.replace('%', "%%"));
@@ -719,7 +734,7 @@ impl Tr {
                         }
                         fmt.push(' ');
                         fmt.push_str(&self.conv_for(a));
-                        out_args.push(self.expr(a));
+                        out_args.push(self.arg_out(a));
                     }
                 }
             } else {
@@ -734,7 +749,7 @@ impl Tr {
                     }
                     first_out = false;
                     fmt.push_str(&self.conv_for(a));
-                    out_args.push(self.expr(a));
+                    out_args.push(self.arg_out(a));
                 }
             }
         }
@@ -758,6 +773,16 @@ impl Tr {
             "char" => "%c".to_string(),
             _ => "%lld".to_string(),
         }
+    }
+
+    /// An argument in the exact width its conversion expects, so a folded
+    /// constant cannot reach `%lld` as a plain `int`.
+    fn arg_out(&mut self, a: &str) -> String {
+        let e = self.expr(a);
+        if self.conv_for(a) != "%lld" || e.contains("long long") || e.contains("double") {
+            return e;
+        }
+        format!("(long long)({})", e)
     }
 
     /// Rewrite the builtin calls inside an expression.

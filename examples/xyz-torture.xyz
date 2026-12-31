@@ -1,0 +1,198 @@
+// torture.xyz - the heaviest program XYZ can carry today.
+// Every feature the dialect has is used at least once.
+
+fn fib(n) {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn classify(n) {
+    if n % 15 == 0 {
+        return "FizzBuzz"
+    } else if n % 3 == 0 {
+        return "Fizz"
+    } else if n % 5 == 0 {
+        return "Buzz"
+    }
+    return "plain"
+}
+
+fn is_prime(n) {
+    if n < 2 {
+        return 0
+    }
+    let d = 2
+    while d * d <= n {
+        if n % d == 0 {
+            return 0
+        }
+        d += 1
+    }
+    return 1
+}
+
+fn repeat(s, times) {
+    let out = ""
+    let i = 0
+    while i < times {
+        out = concat(out, s)
+        i += 1
+    }
+    return out
+}
+
+fn main() {
+    print("how many numbers (1..16)? ")
+    let n = input_int()
+    if n < 1 || n > 16 {
+        println("out of range")
+        return 1
+    }
+
+    // A hand rolled generator, so the run is repeatable.
+    let data = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let seed = 7
+    let i = 0
+    while i < n {
+        seed = (seed * 75 + 74) % 65537
+        data[i] = seed % 1000
+        i += 1
+    }
+
+    print("raw     : ")
+    i = 0
+    while i < n {
+        print("{} ", data[i])
+        i += 1
+    }
+    println("")
+
+    // Bubble sort, with an early exit when a pass moves nothing.
+    let pass = 0
+    let swaps = 0
+    let sorted = 0
+    while pass < n {
+        let j = 0
+        let moved = 0
+        while j + 1 < n - pass {
+            if data[j] > data[j + 1] {
+                let t = data[j]
+                data[j] = data[j + 1]
+                data[j + 1] = t
+                moved += 1
+                swaps += 1
+            }
+            j += 1
+        }
+        pass += 1
+        if moved == 0 {
+            sorted = 1
+            break
+        }
+    }
+
+    print("sorted  : ")
+    i = 0
+    while i < n {
+        print("{} ", data[i])
+        i += 1
+    }
+    println("")
+    println("passes {}, swaps {}, early exit {}", pass, swaps, sorted)
+
+    // Sum, extremes and a real average.
+    let sum = 0
+    let min = data[0]
+    let max = data[0]
+    i = 0
+    while i < n {
+        sum += data[i]
+        if data[i] < min {
+            min = data[i]
+        }
+        if data[i] > max {
+            max = data[i]
+        }
+        i += 1
+    }
+    let mean = sum * 1.0 / n
+    let spread = (max - min) * 1.0 / 2.0
+    println("min {}, max {}, sum {}, mean {:.2}, half spread {:.1}", min, max, sum, mean, spread)
+
+    // Recursion.
+    println("fib(20) = {}  fib(24) = {}", fib(20), fib(24))
+
+    // Primes inside the sorted data, using continue.
+    print("primes  : ")
+    i = 0
+    let found = 0
+    while i < n {
+        if is_prime(data[i]) == 0 {
+            i += 1
+            continue
+        }
+        print("{} ", data[i])
+        found += 1
+        i += 1
+    }
+    println("(count {})", found)
+
+    // Nested loops: a triangle, odd columns skipped, stopped at width 6.
+    let row = 1
+    loop {
+        if row > 6 {
+            break
+        }
+        let col = 0
+        while col < row {
+            if col % 2 == 1 {
+                col += 1
+                continue
+            }
+            print("*")
+            col += 1
+        }
+        println("")
+        row += 1
+    }
+
+    // Strings returned from a function, and compared by value.
+    let bar = repeat("=", 24)
+    println(bar)
+    let tag = concat(classify(15), concat("/", classify(7)))
+    if tag == "FizzBuzz/plain" {
+        println("tags agree: {}", tag)
+    } else {
+        println("tags differ: {}", tag)
+    }
+
+    let fizz = ""
+    let k = 1
+    while k <= 15 {
+        fizz = concat(fizz, classify(k))
+        fizz = concat(fizz, " ")
+        k += 1
+    }
+    println("{}", fizz)
+
+    // Floats and integer division next to each other.
+    println("7/2 = {}, 7.0/2.0 = {}, 10%3 = {}", 7 / 2, 7.0 / 2.0, 10 % 3)
+
+    // A report goes to disk and comes back identical.
+    let report = concat(bar, concat("\nsorted numbers: ", repeat("*", found)))
+    if write_file("torture.txt", report) {
+        let back = read_file("torture.txt")
+        if back == report {
+            println("file round trip: identical ({} bytes)", len(back))
+        } else {
+            println("file round trip: differs")
+        }
+        remove_file("torture.txt")
+    } else {
+        println("could not write the report")
+    }
+    println(bar)
+    println("done")
+}
