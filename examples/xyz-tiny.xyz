@@ -1,0 +1,9 @@
+#include <stdio.h>
+
+fn main() -> i32 {
+    let a = 3;
+    let b = 3;
+    let s = a + b;
+    println!("sum = {}", s);
+    return 0;
+}

@@ -23,6 +23,7 @@ use std::io::IsTerminal;
 mod runtime;
 mod x86;
 mod types;
+mod xyz;
 
 use codegen::{Abi, Codegen};
 use codegen_386::Codegen386;
@@ -49,6 +50,14 @@ enum DepsMode {
     MM,
     MD,
     MMD,
+}
+
+/// Source-to-source conversion between the XYZ language and C.
+#[derive(Clone, Copy, PartialEq)]
+enum Conv {
+    None,
+    XyzToC,
+    CToXyz,
 }
 
 struct Opts {
@@ -81,6 +90,10 @@ struct Opts {
     opt: u8,
     /// `-g`: emit DWARF .debug_line (x86-64 ELF only)
     debug: bool,
+    /// force the XYZ front end even when the input does not end in .xyz
+    xyz: bool,
+    /// source-to-source XYZ <-> C conversion instead of compiling
+    conv: Conv,
 }
 
 impl Default for Opts {
@@ -109,6 +122,8 @@ impl Default for Opts {
             internal: true,
             opt: 1,
             debug: false,
+            xyz: false,
+            conv: Conv::None,
         }
     }
 }
@@ -139,7 +154,7 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     pp.define("__STDC_VERSION__", &std_ver.to_string());
     pp.define("__STDC_HOSTED__", if freestanding { "0" } else { "1" });
     pp.define("__rcc__", "1");
-    pp.define("__rcc_version__", "10424");
+    pp.define("__rcc_version__", "10425");
     if abi == Abi::Win64 {
         // The bundled headers need to know that unnamed arguments walk the
         // shadow slots in eight-byte steps.
@@ -216,8 +231,8 @@ fn predefine(pp: &mut Preprocessor, abi: Abi, std_ver: u32, freestanding: bool, 
     }
 }
 
-const VERSION: &str = "1.4.24";
-const BUILD_ID: &str = "2026-12-30";
+const VERSION: &str = "1.4.25";
+const BUILD_ID: &str = "2026-12-31";
 
 fn abi_name(abi: Abi) -> &'static str {
     match abi {
@@ -275,10 +290,38 @@ fn usage() {
          -v, --version      print version and build id\n  \
          --verbose          show the commands being run\n  \
          --where            print the installed root directory\n  \
-         -dumpversion       print the bare version number\n\n         an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
+         -dumpversion       print the bare version number\n\n         \
+         xyz options:\n  \
+         -xyz               compile input as XYZ regardless of its suffix\n  \
+         -xyz2c             rewrite XYZ source into C source\n  \
+         -c2xyz             rewrite C source into XYZ source\n  \
+         a .xyz input is compiled by the XYZ front end and left on disk untouched.\n\n         \
+         an input file is C source unless it is .o, .a or .s, so the .c suffix is optional.\n         \
          -S output is rewritten per target: Linux ELF, Windows COFF.",
         version_line()
     );
+}
+
+/// `-xyz2c` / `-c2xyz`: rewrite one source file into the other language.
+fn run_convert(o: &Opts, from_xyz: bool) -> Result<(), String> {
+    if o.inputs.len() != 1 {
+        return Err("conversion takes exactly one input file".to_string());
+    }
+    let input = &o.inputs[0];
+    let src = std::fs::read_to_string(input)
+        .map_err(|e| format!("cannot read '{}': {}", input, io_text(&e)))?;
+    let text = if from_xyz {
+        xyz::to_c(&src, input)?
+    } else {
+        xyz::from_c(&src, input)?
+    };
+    match &o.output {
+        Some(p) => std::fs::write(p, text).map_err(|e| io_text(&e)),
+        None => {
+            print!("{}", text);
+            Ok(())
+        }
+    }
 }
 
 fn sys_include_dir() -> PathBuf {
@@ -812,6 +855,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut o = Opts::default();
     let mut i = 0usize;
     let mut target_given = false;
+    let mut opt_given = false;
     while i < args.len() {
         let a = args[i].clone();
         if a == "-o" {
@@ -903,6 +947,7 @@ fn run(args: &[String]) -> Result<(), String> {
             target_given = true;
         } else if a == "-O" {
             o.opt = 1;
+            opt_given = true;
         } else if a.starts_with("-O") {
             o.opt = match &a[2..] {
                 "0" => 0,
@@ -911,6 +956,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 "3" | "s" | "z" | "fast" => 2,
                 _ => 1,
             };
+            opt_given = true;
+        } else if a == "-xyz" || a == "--xyz" {
+            o.xyz = true;
+        } else if a == "-xyz2c" || a == "--xyz2c" {
+            o.xyz = true;
+            o.conv = Conv::XyzToC;
+        } else if a == "-c2xyz" || a == "--c2xyz" {
+            o.conv = Conv::CToXyz;
         } else if a == "-g" || a == "-g0" || a == "-g1" || a == "-g2" || a == "-g3" || a == "-ggdb" {
             o.debug = true;
         } else if a == "--verbose" {
@@ -977,6 +1030,19 @@ fn run(args: &[String]) -> Result<(), String> {
 
     if o.inputs.is_empty() {
         return Err("no input files".to_string());
+    }
+
+    // Source-to-source conversion between XYZ and C.
+    if o.conv != Conv::None {
+        return run_convert(&o, o.conv == Conv::XyzToC);
+    }
+
+    // XYZ builds default to the size-oriented optimiser level; an explicit -O
+    // on the command line still wins.
+    let xyz_requested =
+        o.xyz || o.inputs.iter().any(|p| p.to_ascii_lowercase().ends_with(".xyz"));
+    if xyz_requested && !opt_given && o.opt < 2 {
+        o.opt = 2;
     }
 
     // Linking objects alone: adopt the target the first object was built for,
@@ -1046,10 +1112,19 @@ fn run(args: &[String]) -> Result<(), String> {
         let lower = input.to_ascii_lowercase();
         let is_object = lower.ends_with(".o") || lower.ends_with(".a");
         let is_asm = lower.ends_with(".s");
+        let is_xyz = o.xyz || lower.ends_with(".xyz");
         if !is_object && !is_asm {
             c_count += 1;
 
-            let mut pp = Preprocessor::new(include_dirs.clone());
+            let mut dirs = include_dirs.clone();
+            if is_xyz {
+                if let Some(p) = Path::new(input).parent() {
+                    if !p.as_os_str().is_empty() {
+                        dirs.push(p.to_path_buf());
+                    }
+                }
+            }
+            let mut pp = Preprocessor::new(dirs);
             predefine(&mut pp, o.abi, o.std_ver, o.freestanding, o.host_headers);
             for d in &o.defines {
                 let (name, val) = match d.split_once('=') {
@@ -1068,7 +1143,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 t.retain(|x| x.kind != lexer::TokKind::Eof);
                 tokens.append(&mut t);
             }
-            let mut main_tok = pp.preprocess(Path::new(input))?;
+            // XYZ source goes through rcc's own front end in memory: no
+            // intermediate C file is written and no external C compiler runs.
+            let mut main_tok = if is_xyz {
+                let src = std::fs::read_to_string(input)
+                    .map_err(|e| format!("cannot read '{}': {}", input, io_text(&e)))?;
+                let lowered = xyz::front_end(&src, input)?;
+                pp.preprocess_str(&lowered, input)?
+            } else {
+                pp.preprocess(Path::new(input))?
+            };
             tokens.append(&mut main_tok);
             for w in &pp.warnings {
                 if o.werror {
